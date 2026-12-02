@@ -11,16 +11,10 @@ router = APIRouter(prefix="/custom/youtube")
 slots = asyncio.Semaphore(max(1, settings.max_concurrent_jobs))
 
 
-def watch_url(video_id: str) -> str:
-    url = youtube_video_url(video_id)
-    if not url:
-        raise HTTPException(400, "无效的 YouTube 视频 ID")
-    return url
-
-
 @router.get("/{video_id}/metadata")
 async def metadata(video_id: str):
-    watch_url(video_id)
+    if not youtube_video_url(video_id):
+        raise HTTPException(400, "无效的 YouTube 视频 ID")
     async with slots:
         item, = await enrich([{"youtubeVideoId": video_id}])
     if not item.get("youtubeTitle") and item.get("youtubeViewCount") is None and not item.get("youtubeDurationSeconds"):
