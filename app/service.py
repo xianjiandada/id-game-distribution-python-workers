@@ -149,7 +149,7 @@ class JobService:
 
 def _content_hash(item: dict) -> str:
     """根据平台素材字段生成稳定指纹，排除查询和抓取时间等上下文。"""
-    ignored = {"queryID", "keyword", "media", "collectionDate", "collectedAt"}
+    ignored = {"queryID", "keyword", "media", "collectionDate", "collectedAt", "publicMetrics"}
     content = {key: value for key, value in item.items() if key not in ignored}
     encoded = json.dumps(content, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()

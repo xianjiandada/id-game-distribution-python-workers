@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 
 from .config import settings
+from .metric_reading import observation, reading
 
 _ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _FETCH_LIMIT = 4
@@ -32,16 +33,12 @@ def _ensure_table(connection: sqlite3.Connection) -> None:
         """CREATE TABLE IF NOT EXISTS youtube_video_meta (
             video_id TEXT PRIMARY KEY,
             title TEXT,
-            view_count INTEGER,
-            views_checked_at TEXT,
             duration_seconds INTEGER,
             language TEXT,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )"""
     )
-    if "views_checked_at" not in {row[1] for row in connection.execute("PRAGMA table_info(youtube_video_meta)")}:
-        connection.execute("ALTER TABLE youtube_video_meta ADD COLUMN views_checked_at TEXT")
-        connection.execute("UPDATE youtube_video_meta SET view_count=NULL WHERE view_count=0")
+    # 兼容旧 SQLite 表，历史数值列无需搬迁；新版本只读取静态元数据。
     if "duration_seconds" not in {row[1] for row in connection.execute("PRAGMA table_info(youtube_video_meta)")}:
         connection.execute("ALTER TABLE youtube_video_meta ADD COLUMN duration_seconds INTEGER")
 
@@ -56,8 +53,7 @@ def _lookup(video_ids: list[str], database_path: str) -> dict[str, dict[str, Any
         _ensure_table(connection)
         placeholders = ",".join("?" for _ in video_ids)
         rows = connection.execute(
-            "SELECT video_id, title, view_count, duration_seconds, language, "
-            "views_checked_at > datetime('now', '-1 day') AS fresh "
+            "SELECT video_id, title, duration_seconds, language "
             f"FROM youtube_video_meta WHERE video_id IN ({placeholders})",
             video_ids,
         ).fetchall()
@@ -71,16 +67,14 @@ def _store(video_id: str, metadata: dict[str, Any], database_path: str) -> None:
         _ensure_table(connection)
         connection.execute(
             "INSERT INTO youtube_video_meta "
-            "(video_id, title, view_count, duration_seconds, language, views_checked_at) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP) "
+            "(video_id, title, duration_seconds, language) VALUES (?, ?, ?, ?) "
             "ON CONFLICT(video_id) DO UPDATE SET title=COALESCE(excluded.title, title), "
-            "view_count=COALESCE(excluded.view_count, view_count), language=COALESCE(excluded.language, language), "
+            "language=COALESCE(excluded.language, language), "
             "duration_seconds=COALESCE(excluded.duration_seconds, duration_seconds), "
-            "views_checked_at=CURRENT_TIMESTAMP, "
             "updated_at=CURRENT_TIMESTAMP",
             (
                 video_id,
                 metadata.get("title") or None,
-                metadata.get("view_count"),
                 metadata.get("duration_seconds"),
                 metadata.get("language") or None,
             ),
@@ -185,21 +179,27 @@ async def enrich(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not ids:
         return items
     cached = await asyncio.to_thread(_lookup, ids, settings.database_path)
-    missing = [video_id for video_id in ids if not cached.get(video_id, {}).get("fresh")]
+    # 数值必须来自本轮公开响应；本地缓存只用于补齐标题、语言和时长。
     semaphore = asyncio.Semaphore(_FETCH_LIMIT)
 
-    async def fetch(video_id: str) -> tuple[str, dict[str, Any] | None]:
+    async def fetch(video_id: str):
         async with semaphore:
-            return video_id, await asyncio.to_thread(_fetch_sync, video_id)
+            metadata = await asyncio.to_thread(_fetch_sync, video_id)
+            point = reading("YOUTUBE_VIEWS", (metadata or {}).get("view_count"), failed=metadata is None)
+            return video_id, metadata, observation([point])
 
-    fetched = await asyncio.gather(*(fetch(video_id) for video_id in missing))
-    for video_id, metadata in fetched:
-        await asyncio.to_thread(_store, video_id, metadata or {}, settings.database_path)
+    fetched = await asyncio.gather(*(fetch(video_id) for video_id in ids))
+    points = {}
+    for video_id, metadata, point in fetched:
+        points[video_id] = point
+        if metadata:
+            await asyncio.to_thread(_store, video_id, metadata, settings.database_path)
         cached.setdefault(video_id, {}).update({k: v for k, v in (metadata or {}).items() if v is not None and v != ""})
     for item in items:
         video_id = str(item.get("youtubeVideoId") or "").strip()
         if not _ID_PATTERN.fullmatch(video_id):
             continue
+        item["publicMetrics"] = points[video_id]
         item["youtubeVideoUrl"] = youtube_video_url(video_id)
         metadata = cached.get(video_id)
         if metadata:

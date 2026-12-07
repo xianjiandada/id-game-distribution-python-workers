@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from playwright.async_api import Error as BrowserError, async_playwright
 
+from ...metric_reading import meta_readings, observation
 from ...creative_fields import infer_function, infer_language
 from ...models import JobStatus, WorkerResult
 from ..base import BaseWorker
@@ -57,6 +58,7 @@ class MetaLibraryWorker(BaseWorker):
                         break
                     await self._read_transparency(page, item)
                     meta = item["platformData"]
+                    item["publicMetrics"] = observation(meta_readings(meta))
                     package = meta.get("landingAppID")
                     if package and re.fullmatch(r"[\w.]+", package, re.ASCII) and urlsplit(item.get("landingUrl") or "").hostname == "play.google.com":
                         if package not in listings:
@@ -212,7 +214,7 @@ class MetaLibraryWorker(BaseWorker):
 
         def matches(response):
             form = parse_qs(response.request.post_data or "")
-            if form.get("fb_api_req_friendly_name") != ["AdLibraryV3AdDetailsQuery"]:
+            if form.get("fb_api_req_friendly_name") not in (["AdLibraryV3AdDetailsQuery"], ["AdLibraryAdDetailsQuery"]):
                 return False
             try:
                 return str(json.loads(form.get("variables", ["{}"])[0]).get("adArchiveID")) == ad_id

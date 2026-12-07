@@ -8,7 +8,7 @@ from app import youtube_meta as meta
 
 
 @pytest.mark.asyncio
-async def test_enrich_replaces_placeholder_and_caches_verified_zero(monkeypatch, tmp_path):
+async def test_enrich_refreshes_verified_zero_each_run(monkeypatch, tmp_path):
     path = str(tmp_path / "worker.db")
     monkeypatch.setattr(meta, "settings", replace(meta.settings, database_path=path))
     video = "kuSTA4K0FaU"
@@ -16,7 +16,7 @@ async def test_enrich_replaces_placeholder_and_caches_verified_zero(monkeypatch,
         db.execute("CREATE TABLE youtube_video_meta(video_id TEXT PRIMARY KEY, title TEXT, view_count INTEGER,"
                    " language TEXT, updated_at TEXT)")
         db.execute("INSERT INTO youtube_video_meta VALUES(?, 'Old title', 0, 'en', CURRENT_TIMESTAMP)", (video,))
-    assert meta._lookup([video], path)[video]["view_count"] is None
+    assert "view_count" not in meta._lookup([video], path)[video]
     calls = []
 
     def watch(*args, **kwargs):
@@ -29,7 +29,7 @@ async def test_enrich_replaces_placeholder_and_caches_verified_zero(monkeypatch,
         items = await meta.enrich([{"youtubeVideoId": video}, {"youtubeVideoId": video}])
         assert all(item["youtubeViewCount"] == 0 and item["youtubeDurationSeconds"] == 15 for item in items)
         assert all(item["language"] == "en" for item in items)
-    assert len(calls) == 1
+    assert len(calls) == 2
 
 
 @pytest.mark.asyncio

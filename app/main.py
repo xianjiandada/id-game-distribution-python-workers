@@ -5,6 +5,7 @@ from fastapi import FastAPI, HTTPException, status
 from .callback import JavaCallbackClient
 from .config import settings
 from .custom_youtube import router as custom_youtube_router
+from .public_metrics import router as public_metrics_router
 from .models import JobSubmitRequest, JobSubmitResponse
 from .registry import WorkerRegistry
 from .service import JobService
@@ -16,6 +17,7 @@ def create_app() -> FastAPI:
     """创建 FastAPI 应用并注册内置 Worker。"""
     app = FastAPI(title=settings.app_name, version="0.1.0")
     app.include_router(custom_youtube_router)
+    app.include_router(public_metrics_router)
     registry = WorkerRegistry()
     registry.register(MetaLibraryWorker())
     registry.register(GoogleTransparencyWorker())
