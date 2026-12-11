@@ -33,6 +33,9 @@ class JobSubmitRequest(BaseModel):
     runID: int | str | None = None
     # 平台专属参数，例如关键词、国家和最大抓取数量。
     payload: dict[str, Any] = Field(default_factory=dict)
+    # Java 先登记任务编号和本次运行专用凭据，独立提交可省略。
+    jobID: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    callbackToken: str | None = Field(default=None, min_length=32, max_length=128, repr=False)
     # 可选的任务级回调地址；生产建议使用服务端默认地址。
     callbackUrl: str | None = Field(default=None, max_length=500)
 

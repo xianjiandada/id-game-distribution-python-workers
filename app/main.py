@@ -1,5 +1,9 @@
 """FastAPI 应用入口和内部任务接口。"""
 
+import asyncio
+import sqlite3
+from contextlib import asynccontextmanager, suppress
+
 from fastapi import FastAPI, HTTPException, status
 
 from .callback import JavaCallbackClient
@@ -15,7 +19,19 @@ from .workers.meta_library.worker import MetaLibraryWorker
 
 def create_app() -> FastAPI:
     """创建 FastAPI 应用并注册内置 Worker。"""
-    app = FastAPI(title=settings.app_name, version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        recovery = asyncio.create_task(app.state.jobs.recover())
+        try:
+            yield
+        finally:
+            recovery.cancel()
+            with suppress(asyncio.CancelledError):
+                await recovery
+            if app.state.jobs.tasks:
+                await asyncio.gather(*list(app.state.jobs.tasks.values()), return_exceptions=True)
+
+    app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
     app.include_router(custom_youtube_router)
     app.include_router(public_metrics_router)
     registry = WorkerRegistry()
@@ -40,13 +56,15 @@ def create_app() -> FastAPI:
         """登记并异步派发任务，接口不会等待网页抓取完成。"""
         try:
             job = app.state.jobs.submit(request)
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=409, detail="任务编号已登记") from exc
         except KeyError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return JobSubmitResponse(jobID=job.jobID, runID=job.runID, worker=job.worker, status=job.status, acceptedAt=job.acceptedAt)
 
     @app.get("/jobs/{jobID}")
     async def get_job(jobID: str):
-        """按 Python jobID 查询内存中的实时任务状态。"""
+        """按 Python jobID 查询运行状态或 SQLite 中的已完成结果。"""
         job = app.state.jobs.get(jobID)
         if not job:
             raise HTTPException(status_code=404, detail="job not found")

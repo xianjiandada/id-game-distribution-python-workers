@@ -9,7 +9,7 @@ from .models import CallbackPayload
 class CallbackSender(Protocol):
     """定义回调发送器接口，便于生产实现和测试替身解耦。"""
 
-    async def send(self, payload: CallbackPayload, callback_url: str | None) -> None:
+    async def send(self, payload: CallbackPayload, callback_url: str | None, token: str | None = None) -> None:
         """把一次 Worker 结果发送给 Java Manager。"""
         ...
 
@@ -29,15 +29,15 @@ class JavaCallbackClient:
             return f"{self.settings.java_callback_base_url.rstrip('/')}/{payload.runID}/callback"
         return None
 
-    async def send(self, payload: CallbackPayload, callback_url: str | None) -> None:
+    async def send(self, payload: CallbackPayload, callback_url: str | None, token: str | None = None) -> None:
         """发送 JSON 回调；没有配置地址时允许本地脱离 Java 单独运行。"""
         url = self._url(payload, callback_url)
         if not url:
             return
-        # Manager 回调接口通过 @NoNeedLogin 和 @NoNeedCheckHeader 放行，
-        # 当前协议不附加额外认证请求头。
+        # 凭据仅用于当前运行，不进入任务查询视图或错误日志。
         headers = {"Content-Type": "application/json"}
-        # 建连失败快速返回；收到响应前 Manager 可能仍在逐条下载、上传和提交事务。
+        if token:
+            headers["X-Creative-Callback"] = token
         timeout = httpx.Timeout(self.settings.callback_timeout_seconds, connect=10, pool=10, write=60)
         async with httpx.AsyncClient(timeout=timeout) as client:
             response = await client.post(url, json=payload.model_dump(mode="json"), headers=headers)

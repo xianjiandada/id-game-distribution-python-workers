@@ -1,5 +1,7 @@
 """Python Worker 本地任务数据库，默认使用 SQLite 作为运行审计和断点记录。"""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import json
 import sqlite3
 from pathlib import Path
@@ -17,11 +19,16 @@ class JobStore:
             Path(database_path).parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
 
-    def _connect(self) -> sqlite3.Connection:
-        """打开一个短生命周期连接，并使用 Row 方便后续扩展查询。"""
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """为一次读写打开连接，提交或回滚后立即关闭底层句柄。"""
         connection = sqlite3.connect(self.database_path, timeout=30)
         connection.row_factory = sqlite3.Row
-        return connection
+        try:
+            with connection:
+                yield connection
+        finally:
+            connection.close()
 
     def _initialize(self) -> None:
         """初始化任务表和素材表；唯一键保证同一素材不会重复保存。"""
@@ -64,6 +71,11 @@ class JobStore:
                     -- Worker 结束时间。
                     finishedAt TEXT
                 );
+                -- 回执确认前保留原始信封，重启后按可重试时间恢复。
+                CREATE TABLE IF NOT EXISTS worker_callback (
+                    jobID TEXT PRIMARY KEY, body TEXT NOT NULL, url TEXT, token TEXT,
+                    attempts INTEGER NOT NULL DEFAULT 0, nextAttempt INTEGER NOT NULL DEFAULT 0
+                );
                 -- worker_item 保存平台素材快照，按来源和外部素材 ID 幂等。
                 CREATE TABLE IF NOT EXISTS worker_item (
                     -- 平台或标准化来源名称。
@@ -90,17 +102,19 @@ class JobStore:
             )
             columns = {row[1] for row in connection.execute("PRAGMA table_info(worker_job)")}
             for name, definition in (
+                ("resultJson", "TEXT"),
                 ("restrictionType", "TEXT"),
                 ("restrictionEvidence", "TEXT"),
             ):
                 if name not in columns:
                     connection.execute(f"ALTER TABLE worker_job ADD COLUMN {name} {definition}")
+
     def save_submitted(self, job: JobView) -> None:
-        """保存刚接收的任务，支持同一 jobID 重试覆盖。"""
+        """保存刚接收的任务，由主键拒绝同一 jobID 的重复派发。"""
         with self._connect() as connection:
             connection.execute(
                 """
-                INSERT OR REPLACE INTO worker_job
+                INSERT INTO worker_job
                 (jobID, runID, queryID, keyword, worker, status, payloadJson,
                  acceptedAt)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -117,7 +131,8 @@ class JobStore:
                 ),
             )
 
-    def save_finished(self, job: JobView) -> None:
+    def save_finished(self, job: JobView, body: str | None = None, url: str | None = None,
+                      token: str | None = None) -> None:
         """更新任务最终状态，并同步保存每条素材的最新快照。"""
         with self._connect() as connection:
             connection.execute(
@@ -140,6 +155,10 @@ class JobStore:
                     job.jobID,
                 ),
             )
+            connection.execute("UPDATE worker_job SET resultJson=? WHERE jobID=?", (job.model_dump_json(), job.jobID))
+            if body is not None:
+                connection.execute("INSERT INTO worker_callback(jobID, body, url, token) VALUES(?,?,?,?)",
+                                   (job.jobID, body, url, token))
             for item in job.items:
                 media = str(item.get("media") or job.worker)
                 external_id = item.get("externalAdID")
@@ -163,3 +182,32 @@ class JobStore:
                         json.dumps(item, ensure_ascii=False),
                     ),
                 )
+
+    def result(self, job_id: str) -> JobView | None:
+        """完成后的任务按需读取审计，不在内存长期保留素材正文。"""
+        with self._connect() as db:
+            row = db.execute("SELECT resultJson FROM worker_job WHERE jobID=?", (job_id,)).fetchone()
+        return JobView.model_validate_json(row[0]) if row and row[0] else None
+
+    def due(self) -> list[str]:
+        """每次只读取有限的任务编号，避免一次加载全部待回调正文。"""
+        with self._connect() as db:
+            return [row[0] for row in db.execute(
+                "SELECT jobID FROM worker_callback WHERE nextAttempt<=strftime('%s','now') "
+                "ORDER BY nextAttempt,jobID LIMIT 16")]
+
+    def envelope(self, job_id: str):
+        """只为即将发送的单个任务读取信封。"""
+        with self._connect() as db:
+            return db.execute("SELECT body,url,token FROM worker_callback WHERE jobID=?", (job_id,)).fetchone()
+
+    def acknowledged(self, job_id: str) -> None:
+        """收到 Manager 的幂等确认后清理凭据和待发正文。"""
+        with self._connect() as db:
+            db.execute("DELETE FROM worker_callback WHERE jobID=?", (job_id,))
+
+    def retry_later(self, job_id: str) -> None:
+        """暂时失败按指数退避，最多间隔一小时。"""
+        with self._connect() as db:
+            db.execute("UPDATE worker_callback SET nextAttempt=strftime('%s','now')+min(3600,10*(1<<min(attempts,9))),"
+                       "attempts=attempts+1 WHERE jobID=?", (job_id,))

@@ -26,7 +26,7 @@ class JobService:
         self.callback = callback
         self.settings = settings
         self.jobs: dict[str, JobView] = {}
-        self.callback_urls: dict[str, str | None] = {}
+        self.sending: set[str] = set()
         self.tasks: dict[str, asyncio.Task] = {}
         self.semaphore = asyncio.Semaphore(settings.max_concurrent_jobs)
         self.store = store or JobStore(settings.database_path)
@@ -34,7 +34,7 @@ class JobService:
     def submit(self, request: JobSubmitRequest) -> JobView:
         """校验请求、登记任务并立即创建后台协程。"""
         self.registry.get(request.worker)
-        job_id = uuid4().hex
+        job_id = request.jobID or uuid4().hex
         job = JobView(
             jobID=job_id,
             runID=request.runID,
@@ -48,17 +48,16 @@ class JobService:
             windowEnd=request.payload.get("windowEnd"),
             acceptedAt=utc_now(),
         )
-        self.jobs[job_id] = job
-        self.callback_urls[job_id] = request.callbackUrl
         self.store.save_submitted(job)
-        self.tasks[job_id] = asyncio.create_task(self._run(job_id))
+        self.jobs[job_id] = job
+        self.tasks[job_id] = asyncio.create_task(self._run(job_id, request.callbackUrl, request.callbackToken))
         return job
 
     def get(self, job_id: str) -> JobView | None:
         """返回进程内任务快照；任务不存在时返回空值。"""
-        return self.jobs.get(job_id)
+        return self.jobs.get(job_id) or self.store.result(job_id)
 
-    async def _run(self, job_id: str) -> None:
+    async def _run(self, job_id: str, url: str | None, token: str | None) -> None:
         """执行单个 Worker，并把成功、失败和超时统一转换为回调结果。"""
         job = self.jobs[job_id]
         job.status = JobStatus.RUNNING
@@ -78,13 +77,17 @@ class JobService:
             self._apply_result(job, WorkerResult(status=JobStatus.FAILED, errorCode="WORKER_EXCEPTION", errorMessage=str(exc)[:500]))
         finally:
             job.finishedAt = utc_now()
+            # 审计、素材及待发信封一起提交，回执丢失时可重发同一份内容。
+            payload = self._payload(job)
+            self.store.save_finished(job, payload.model_dump_json(), url, token)
             try:
-                await self._callback(job)
+                await self.deliver(job_id, job)
             finally:
                 level = logging.ERROR if job.status in (JobStatus.FAILED, JobStatus.TIMEOUT) else logging.INFO
                 logger.log(level, "结束任务 runID=%s queryID=%s jobID=%s worker=%s status=%s fetchedCount=%s errorCode=%s",
                            job.runID, job.queryID, job.jobID, job.worker, job.status.value, job.fetchedCount, job.errorCode)
-                self.store.save_finished(job)
+                self.jobs.pop(job_id, None)
+                self.tasks.pop(job_id, None)
 
     @staticmethod
     def _apply_result(job: JobView, result: WorkerResult) -> None:
@@ -114,9 +117,10 @@ class JobService:
             result.errorMessage[:1000] if job.restrictionType and result.errorMessage else None
         )
 
-    async def _callback(self, job: JobView) -> None:
+    @staticmethod
+    def _payload(job: JobView) -> CallbackPayload:
         """组装回调契约并发送给 Java；回调失败不覆盖原始抓取状态。"""
-        payload = CallbackPayload(
+        return CallbackPayload(
             runID=job.runID,
             jobID=job.jobID,
             worker=job.worker,
@@ -137,14 +141,44 @@ class JobService:
             restrictionType=job.restrictionType,
             restrictionEvidence=job.restrictionEvidence,
         )
+
+    async def deliver(self, job_id: str, job: JobView | None = None) -> None:
+        """重放已持久化的原始终态；同一进程中每个任务同时只发送一次。"""
+        if job_id in self.sending:
+            return
+        row = self.store.envelope(job_id)
+        if row is None:
+            return
+        self.sending.add(job_id)
         try:
-            await self.callback.send(payload, self.callback_urls.get(job.jobID))
+            payload = CallbackPayload.model_validate_json(row["body"])
+            if row["token"]:
+                await self.callback.send(payload, row["url"], row["token"])
+            else:
+                await self.callback.send(payload, row["url"])
+            self.store.acknowledged(job_id)
         except Exception as exc:  # 回调失败不覆盖原始 Worker 结果
+            self.store.retry_later(job_id)
+            if job is None:
+                logger.warning("重试回调失败 jobID=%s exception=%s", job_id, type(exc).__name__)
+                return
             logger.error("回调失败 runID=%s queryID=%s jobID=%s exception=%s",
                          job.runID, job.queryID, job.jobID, type(exc).__name__)
             job.errorCode = job.errorCode or "CALLBACK_FAILED"
             job.errorMessage = job.errorMessage or str(exc)[:500]
             await alert_callback_failure(self.settings, job, exc)
+        finally:
+            self.sending.discard(job_id)
+
+    async def recover(self) -> None:
+        """服务启动即恢复未确认回调，周期扫描同样负责运行期间的重试。"""
+        while True:
+            try:
+                for job_id in self.store.due():
+                    await self.deliver(job_id)
+            except Exception:
+                logger.exception("扫描待确认回调失败")
+            await asyncio.sleep(5)
 
 
 def _content_hash(item: dict) -> str:
