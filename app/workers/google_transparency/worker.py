@@ -2,6 +2,8 @@ import asyncio
 import html
 import json
 import logging
+import math
+import sqlite3
 import re
 import time
 from collections import Counter
@@ -42,6 +44,26 @@ _cooldowns: dict[str, float] = {}
 _consecutive_limits: dict[str, int] = {}
 _preview_locks: dict[str, asyncio.Lock] = {}
 _next_preview: dict[str, float] = {}
+_rpc_lock = asyncio.Lock()
+_next_rpc = 0.0
+_RPC_INTERVAL = 1.5
+_cooldown_store = None
+
+
+def bind_cooldowns(store):
+    """启动时恢复未到期的域名冷却，进程内仍使用单调时钟。"""
+    global _cooldown_store
+    _cooldown_store = store
+    if store:
+        for host, until in store.google_cooldowns():
+            remaining = until - time.time()
+            if remaining > 0:
+                _cooldowns[host] = max(_cooldowns.get(host, 0), time.monotonic() + remaining)
+
+
+def cooldown_seconds():
+    """Quartz 在派发前读取最长剩余时间，避免整批任务进入本地冷却。"""
+    return max(0, math.ceil(max(_cooldowns.values(), default=0) - time.monotonic()))
 
 
 @asynccontextmanager
@@ -57,7 +79,7 @@ async def _preview_slot(host: str):
 def _check_cooldown(host: str):
     if _cooldowns.get(host, 0) > time.monotonic():
         _count("cooldown")
-        raise _RateLimited(f"{host} HTTP 429，等待冷却")
+        raise _RateLimited(f"{host} 本地冷却中，剩余 {math.ceil(_cooldowns[host] - time.monotonic())} 秒")
 
 
 def _cool_down(host: str, retry_after: str | None):
@@ -70,11 +92,17 @@ def _cool_down(host: str, retry_after: str | None):
             seconds = int(retry_after)
         except ValueError:
             try:
-                seconds = parsedate_to_datetime(retry_after).timestamp() - time.time()
+                seconds = math.ceil(parsedate_to_datetime(retry_after).timestamp() - time.time())
             except (TypeError, ValueError, OverflowError):
                 pass
     _cooldowns[host] = max(_cooldowns.get(host, 0), time.monotonic() + max(1, seconds))
-    raise _RateLimited(f"{host} HTTP 429，等待 {max(1, int(seconds))} 秒")
+    remaining = max(1, math.ceil(_cooldowns[host] - time.monotonic()))
+    if _cooldown_store:
+        try:
+            _cooldown_store.save_google_cooldown(host, time.time() + remaining)
+        except sqlite3.Error:
+            logger.exception("无法保存 Google 冷却时间，本进程继续执行冷却")
+    raise _RateLimited(f"{host} HTTP 429，等待 {remaining} 秒")
 
 
 async def _open_google_page(page, url: str, timeout: int):
@@ -240,6 +268,10 @@ class GoogleTransparencyWorker(BaseWorker):
             result = await self._run_atc(payload, keyword.upper()) if rpc else await self._search_web(payload, keyword)
             return result
         finally:
+            if result is not None and rpc:
+                result.scanStats = {key: counts[key] for key in (
+                    "candidates", "old", "known", "skipped", "requests", "lists", "details", "http429", "cooldown"
+                )}
             _run_counts.reset(token)
             logger.info(
                 "Google 抓取汇总 runID=%s queryID=%s route=%s keyword=%s region=%s status=%s "
@@ -321,17 +353,6 @@ class GoogleTransparencyWorker(BaseWorker):
                 if items is None:
                     return WorkerResult(status=JobStatus.FAILED, errorCode="GOOGLE_CREATIVES_UNREADABLE",
                                         errorMessage="Google 素材卡片未返回可识别的平台素材 ID")
-                if items:
-                    # 留出关闭浏览器、回传已采集素材的时间。
-                    remaining = payload.get("_countryDeadline", asyncio.get_running_loop().time() + 900)
-                    remaining -= asyncio.get_running_loop().time() + 5
-                    if remaining > 0:
-                        try:
-                            await asyncio.wait_for(self._load_delivery_regions(page.context, items), remaining)
-                        except (asyncio.TimeoutError, PlaywrightError):
-                            pass
-                        except _RateLimited as exc:
-                            limited = str(exc)
                 if limited:
                     return self._limited_result(items, limited)
                 return WorkerResult(fetchedCount=len(items), newCount=len(items), items=items)
@@ -368,16 +389,26 @@ class GoogleTransparencyWorker(BaseWorker):
     async def _atc_rpc(cls, client: httpx.AsyncClient, method: str, payload: dict) -> dict:
         """调用 ATC 内部 RPC。该接口按 f.req 接收 JSON，而不是普通 REST JSON。"""
         body = "f.req=" + quote(json.dumps(payload, separators=(",", ":")))
+        global _next_rpc
         last_error = "unknown"
         for attempt in range(3):
             host = urlsplit(cls._ATC_RPC).hostname
             _check_cooldown(host)
             try:
-                response = await client.post(
-                    cls._ATC_RPC + method + "?authuser=",
-                    content=body.encode("utf-8"),
-                    headers={"Content-Type": "application/x-www-form-urlencoded"},
-                )
+                # 列表、详情和网络重试共用节奏，收到 429 后先登记冷却再释放锁。
+                async with _rpc_lock:
+                    _check_cooldown(host)
+                    await asyncio.sleep(max(0, _next_rpc - time.monotonic()))
+                    _check_cooldown(host)
+                    _next_rpc = time.monotonic() + _RPC_INTERVAL
+                    _count("lists" if method.startswith("SearchService/") else "details")
+                    response = await client.post(
+                        cls._ATC_RPC + method + "?authuser=",
+                        content=body.encode("utf-8"),
+                        headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    )
+                    if response.status_code == 429:
+                        _cool_down(host, response.headers.get("Retry-After"))
             except httpx.HTTPError as exc:
                 last_error = str(exc)
                 if attempt < 2:
@@ -394,8 +425,6 @@ class GoogleTransparencyWorker(BaseWorker):
                     return data
                 raise RuntimeError("ATC 返回结构异常")
             last_error = f"HTTP {response.status_code}"
-            if response.status_code == 429:
-                _cool_down(host, response.headers.get("Retry-After"))
             break
         raise RuntimeError(f"ATC {method} 失败：{last_error}")
 
@@ -598,13 +627,7 @@ class GoogleTransparencyWorker(BaseWorker):
                             _count("skipped")
                             logger.info("跳过空素材 queryID=%s advertiserID=%s creativeID=%s previewStatus=%s", payload.get("queryID"), advertiser_id, creative_id, preview_status)
                             continue
-                        detail_limit = None
-                        if detail is None:
-                            try:
-                                detail = await self._atc_detail(client, advertiser_id, creative_id)
-                            except _RateLimited as exc:
-                                detail = {}
-                                detail_limit = exc
+                        # 仅在列表未提供预览时由 _atc_preview_urls 查详情，复用其中的地区。
                         creative_text = " ".join(filter(None, [
                             preview.get("previewText"), preview.get("productName"), preview.get("copyText")
                         ]))
@@ -615,7 +638,7 @@ class GoogleTransparencyWorker(BaseWorker):
                             "advertiserID": advertiser_id,
                             "advertiserName": str(creative.get("12") or "") or None,
                             "region": region,
-                            "regions": self._atc_regions(detail),
+                            "regions": self._atc_regions(detail or {}),
                             "format": preview.get("mediaType") or ("TEXT" if preview.get("copyText") else None),
                             "title": preview.get("productName"),
                             "copyText": preview.get("copyText"),
@@ -637,13 +660,11 @@ class GoogleTransparencyWorker(BaseWorker):
                             },
                         }
                         items.append(item)
-                        if detail_limit:
-                            raise detail_limit
                     token = str(data.get("2") or "")
                     if time_limited or whole_page_old or not token or token in seen_tokens:
                         break
                     seen_tokens.add(token)
-            items = await self._enrich_items(items)
+            items = await self._enrich_before_deadline(items, deadline)
             if time_limited:
                 return WorkerResult(status=JobStatus.PARTIAL_SUCCESS if items else JobStatus.TIMEOUT, items=items,
                                     fetchedCount=len(items), newCount=len(items), errorCode="GOOGLE_SCAN_TIME_BUDGET",
@@ -652,57 +673,26 @@ class GoogleTransparencyWorker(BaseWorker):
                 return WorkerResult(status=JobStatus.FAILED, errorCode="GOOGLE_CREATIVES_UNREADABLE", errorMessage=f"ATC 未解析到广告主素材：{advertiser_id}")
             return WorkerResult(fetchedCount=len(items), newCount=len(items), items=items)
         except _RateLimited as exc:
-            items = await self._enrich_items(items)
+            items = await self._enrich_before_deadline(items, deadline)
             return self._limited_result(items, str(exc))
         except (RuntimeError, httpx.HTTPError) as exc:
             return WorkerResult(status=JobStatus.FAILED, errorCode="GOOGLE_ATC_REQUEST_FAILED", errorMessage=str(exc)[:500])
+
+    async def _enrich_before_deadline(self, items, deadline):
+        """YouTube 元数据补充不能耗尽剩余时间，优先回传已经解析的素材。"""
+        remaining = deadline - asyncio.get_running_loop().time() - 5
+        if items and remaining > 0:
+            try:
+                return await asyncio.wait_for(self._enrich_items(items), remaining)
+            except Exception:
+                logger.warning("Google 元数据补充失败或超时，保留 %d 条素材", len(items), exc_info=True)
+        return items
 
     @staticmethod
     def _limited_result(items, message):
         return WorkerResult(status=JobStatus.PARTIAL_SUCCESS if items else JobStatus.FAILED,
                             items=items, fetchedCount=len(items), newCount=len(items),
                             errorCode="GOOGLE_RATE_LIMITED", errorMessage=message, restrictionType="RATE_LIMITED")
-
-    @staticmethod
-    async def _load_delivery_regions(context, items):
-        """读取素材详情的完整展示地区，独立于本次搜索的国家范围。"""
-        detail = await context.new_page()
-        try:
-            for item in items:
-                url = item.get("creativeUrl") or ""
-                if not re.match(r"^https://adstransparency\.google\.com/advertiser/AR[0-9]+/creative/CR[0-9]+", url):
-                    continue
-                try:
-                    global_url = urlsplit(url)._replace(query="region=anywhere", fragment="").geturl()
-                    response = await _open_google_page(detail, global_url, 12000)
-                    if response and response.status == 403:
-                        break
-                    if not response or not response.ok:
-                        continue
-                    await detail.locator("creative-region-filter [role=button]:visible").first.click(timeout=5000)
-                    options = detail.locator("material-select-item[role=option]:visible")
-                    await options.first.wait_for(timeout=3000)
-                    codes = await options.evaluate_all("""(options, countryCodes) => {
-                        const names = new Map();
-                        for (const locale of ['en', 'zh-CN', 'zh-TW', 'zh-HK', document.documentElement.lang || 'en']) {
-                            const display = new Intl.DisplayNames(locale, {type:'region', fallback:'none'});
-                            for (const code of countryCodes) {
-                                const name = display.of(code);
-                                if (name && !['EU','UN','EZ','ZZ'].includes(code)) names.set(name, code);
-                            }
-                        }
-                        for (const [name, code] of Object.entries({
-                            '大韓民國':'KR', '香港':'HK', '澳门':'MO', '澳門':'MO', '台湾':'TW',
-                            '波斯尼亚 黑塞哥维那':'BA', '刚果':'CG', '刚果民主共和国':'CD', '马达加斯加岛':'MG'
-                        })) names.set(name, code);
-                        return [...new Set(options.map(el => names.get(el.innerText.trim())).filter(Boolean))].sort();
-                    }""", sorted(set(COUNTRY_CODES.values())))
-                    if codes:
-                        item["regions"] = codes
-                except PlaywrightError:
-                    continue
-        finally:
-            await detail.close()
 
     @staticmethod
     async def _parse_creatives(

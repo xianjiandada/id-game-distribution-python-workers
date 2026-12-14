@@ -13,7 +13,7 @@ from .public_metrics import router as public_metrics_router
 from .models import JobSubmitRequest, JobSubmitResponse
 from .registry import WorkerRegistry
 from .service import JobService
-from .workers.google_transparency.worker import GoogleTransparencyWorker
+from .workers.google_transparency.worker import GoogleTransparencyWorker, bind_cooldowns, cooldown_seconds
 from .workers.meta_library.worker import MetaLibraryWorker
 
 
@@ -21,6 +21,7 @@ def create_app() -> FastAPI:
     """创建 FastAPI 应用并注册内置 Worker。"""
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        bind_cooldowns(app.state.jobs.store)
         recovery = asyncio.create_task(app.state.jobs.recover())
         try:
             yield
@@ -30,6 +31,7 @@ def create_app() -> FastAPI:
                 await recovery
             if app.state.jobs.tasks:
                 await asyncio.gather(*list(app.state.jobs.tasks.values()), return_exceptions=True)
+            bind_cooldowns(None)
 
     app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
     app.include_router(custom_youtube_router)
@@ -49,7 +51,9 @@ def create_app() -> FastAPI:
     @app.get("/workers")
     async def workers() -> dict:
         """列出当前进程已经注册的 Worker 名称。"""
-        return {"workers": registry.names()}
+        google_busy = any(job.worker == "google_transparency" and job.finishedAt is None
+                          for job in app.state.jobs.jobs.values())
+        return {"workers": registry.names(), "googleCooldownSeconds": cooldown_seconds(), "googleBusy": google_busy}
 
     @app.post("/jobs", response_model=JobSubmitResponse, status_code=status.HTTP_202_ACCEPTED)
     async def submit_job(request: JobSubmitRequest) -> JobSubmitResponse:

@@ -71,6 +71,10 @@ class JobStore:
                     -- Worker 结束时间。
                     finishedAt TEXT
                 );
+                -- Google 提供的冷却期限需跨重启保留，使用 Unix 秒。
+                CREATE TABLE IF NOT EXISTS google_cooldown (
+                    host TEXT PRIMARY KEY, untilEpoch REAL NOT NULL
+                );
                 -- 回执确认前保留原始信封，重启后按可重试时间恢复。
                 CREATE TABLE IF NOT EXISTS worker_callback (
                     jobID TEXT PRIMARY KEY, body TEXT NOT NULL, url TEXT, token TEXT,
@@ -108,6 +112,19 @@ class JobStore:
             ):
                 if name not in columns:
                     connection.execute(f"ALTER TABLE worker_job ADD COLUMN {name} {definition}")
+
+    def google_cooldowns(self):
+        """读取仍在生效的域名冷却。"""
+        with self._connect() as connection:
+            return connection.execute(
+                "SELECT host, untilEpoch FROM google_cooldown WHERE untilEpoch > CAST(strftime('%s','now') AS INTEGER)"
+            ).fetchall()
+
+    def save_google_cooldown(self, host: str, until: float) -> None:
+        """重复写入只延长冷却，避免较短的等待时间覆盖已有期限。"""
+        with self._connect() as connection:
+            connection.execute("INSERT INTO google_cooldown VALUES (?, ?) ON CONFLICT(host) "
+                               "DO UPDATE SET untilEpoch=max(untilEpoch,excluded.untilEpoch)", (host, until))
 
     def save_submitted(self, job: JobView) -> None:
         """保存刚接收的任务，由主键拒绝同一 jobID 的重复派发。"""

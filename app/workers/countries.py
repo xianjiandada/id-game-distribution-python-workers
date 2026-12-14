@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+from collections import Counter
 from itertools import zip_longest
 
 from ..models import JobStatus, WorkerResult
@@ -18,6 +19,8 @@ async def collect_countries(worker, payload, timeout):
     scopes = codes or [None]
     pages = []
     failures = []
+    stats = Counter()
+    limited = None
     last_status = JobStatus.FAILED
     deadline = asyncio.get_running_loop().time() + timeout
     for index, country in enumerate(scopes):
@@ -39,10 +42,15 @@ async def collect_countries(worker, payload, timeout):
             item["regions"] = sorted(set(observed + item.get("regions", [])))
         if len(scopes) == 1:
             return result
+        stats.update(result.scanStats)
         pages.append(result.items)
         if result.status != JobStatus.SUCCESS:
             failures.append(f"{country}: {result.errorMessage or result.status.value}")
             last_status = result.status
+            if result.errorCode == "GOOGLE_RATE_LIMITED":
+                # 同一轮其他地区共享冷却，保留已完成地区和本地区的部分结果。
+                limited = result
+                break
 
     # 轮流取各国结果，拉取条数对整次运行生效。重复素材合并所有命中国家。
     limit = int(payload.get("maxResults") or 0)
@@ -58,8 +66,13 @@ async def collect_countries(worker, payload, timeout):
             elif limit <= 0 or len(items) < limit:
                 items[key] = item
     status = JobStatus.SUCCESS
+    if limited:
+        return WorkerResult(status=JobStatus.PARTIAL_SUCCESS if items else JobStatus.FAILED,
+                            items=list(items.values()), fetchedCount=len(items), newCount=len(items),
+                            scanStats=dict(stats), errorCode=limited.errorCode, restrictionType="RATE_LIMITED",
+                            errorMessage=limited.errorMessage, restrictionEvidence=limited.restrictionEvidence)
     if failures:
         status = JobStatus.PARTIAL_SUCCESS if items or len(failures) < len(scopes) else last_status
-    return WorkerResult(status=status, items=list(items.values()), fetchedCount=len(items), newCount=len(items),
+    return WorkerResult(status=status, scanStats=dict(stats), items=list(items.values()), fetchedCount=len(items), newCount=len(items),
                         errorCode="COUNTRY_QUERY_FAILED" if failures else None,
                         errorMessage=" | ".join(failures)[:500] or None)

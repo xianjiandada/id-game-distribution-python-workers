@@ -60,11 +60,12 @@ class JobService:
     async def _run(self, job_id: str, url: str | None, token: str | None) -> None:
         """执行单个 Worker，并把成功、失败和超时统一转换为回调结果。"""
         job = self.jobs[job_id]
-        job.status = JobStatus.RUNNING
-        job.startedAt = utc_now()
-        logger.info("开始任务 runID=%s queryID=%s jobID=%s worker=%s", job.runID, job.queryID, job.jobID, job.worker)
         try:
             async with self.semaphore:
+                # 排队不计入实际抓取时间。
+                job.status = JobStatus.RUNNING
+                job.startedAt = utc_now()
+                logger.info("开始任务 runID=%s queryID=%s jobID=%s worker=%s", job.runID, job.queryID, job.jobID, job.worker)
                 worker = self.registry.get(job.worker)
                 if job.worker in {"google_transparency", "meta_library"}:
                     result = await collect_countries(worker, job.payload, self.settings.job_timeout_seconds)
@@ -93,6 +94,7 @@ class JobService:
     def _apply_result(job: JobView, result: WorkerResult) -> None:
         """把 Worker 标准结果复制到可查询的任务模型。"""
         job.status = result.status
+        job.scanStats = result.scanStats
         job.fetchedCount = result.fetchedCount
         job.newCount = result.newCount
         job.updatedCount = result.updatedCount
@@ -130,6 +132,7 @@ class JobService:
             media=job.media,
             collectionDate=(job.finishedAt or utc_now()).date().isoformat(),
             collectedAt=job.finishedAt or utc_now(),
+            startedAt=job.startedAt, finishedAt=job.finishedAt, scanStats=job.scanStats,
             windowStart=job.windowStart,
             windowEnd=job.windowEnd,
             fetchedCount=job.fetchedCount,

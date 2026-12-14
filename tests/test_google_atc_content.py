@@ -69,7 +69,7 @@ async def test_empty_previews_do_not_fill_the_quota(monkeypatch, next_page):
     rpc = AsyncMock(side_effect=pages)
     monkeypatch.setattr(worker, "_atc_rpc", rpc)
     detail = AsyncMock(return_value={"17": [{"1": 2724}, {"1": "2484"}, {"1": 2724}, {"1": 999999}]})
-    monkeypatch.setattr(worker, "_atc_detail", detail)
+    monkeypatch.setattr(GoogleTransparencyWorker, "_atc_detail", detail)
 
     async def get_preview(client, url):
         text = '{"finalUrl":"https://store.test/product"}' if url.endswith("/landing") else ""
@@ -82,8 +82,8 @@ async def test_empty_previews_do_not_fill_the_quota(monkeypatch, next_page):
     if next_page:
         assert result.items[0]["externalAdID"] == "CR2"
         assert result.items[0]["landingUrl"] == "https://store.test/product"
-        assert result.items[0]["regions"] == ["ES", "MX"]
-    assert detail.await_count == int(next_page)
+        assert result.items[0]["regions"] == []
+    detail.assert_not_awaited()
     assert rpc.await_count == len(pages)
 
 
@@ -169,12 +169,15 @@ async def test_candidate_budget_applies_even_if_every_row_is_known(monkeypatch):
 async def test_detail_rate_limit_preserves_already_extracted_copy(monkeypatch):
     from app.workers.google_transparency.worker import _RateLimited
     worker = GoogleTransparencyWorker()
-    monkeypatch.setattr(worker, "_atc_rpc", AsyncMock(return_value={"1": [{"2": "CR9"}]}))
-    monkeypatch.setattr(worker, "_atc_preview_urls", AsyncMock(return_value=([], {"copyText": "Recover files"}, None)))
-    monkeypatch.setattr(worker, "_atc_detail", AsyncMock(side_effect=_RateLimited("HTTP 429")))
+    rows = [{"2": "CR9", "3": {"3": {"2": "<div>Recover files</div>"}}}, {"2": "CR10"}]
+    monkeypatch.setattr(worker, "_atc_rpc", AsyncMock(return_value={"1": rows}))
+    detail = AsyncMock(side_effect=_RateLimited("HTTP 429"))
+    monkeypatch.setattr(GoogleTransparencyWorker, "_atc_detail", detail)
     result = await worker.run({"keyword": "AR09354817122947039233"})
     assert result.status == JobStatus.PARTIAL_SUCCESS and result.restrictionType == "RATE_LIMITED"
     assert result.items[0]["copyText"] == "Recover files"
+    assert detail.await_count == 1 and detail.await_args.args[-1] == "CR10"
+    assert result.scanStats["candidates"] == 2
 
 
 @pytest.mark.parametrize("markup,expected", [
@@ -249,3 +252,77 @@ async def test_web_preview_counts_are_isolated_per_run(monkeypatch, caplog):
         assert "route=WEB" in msg and "预览请求=1" in msg
         empty = "keyword=empty" in msg
         assert f"预览成功但无内容={int(empty)}" in msg and f"返回={int(not empty)}" in msg
+
+
+@pytest.mark.asyncio
+async def test_rpc_pacing_cooldown_and_resume_after_restart(tmp_path, monkeypatch):
+    """列表和详情共用请求间隔，重启后仍然遵守 Retry-After。"""
+    from app.storage import JobStore
+    from app.workers.google_transparency import worker as module
+
+    store = JobStore(str(tmp_path / "cooldown.db"))
+    clock = SimpleNamespace(now=0.0, time=module.time.time)
+    clock.monotonic = lambda: clock.now
+
+    async def sleep(seconds):
+        clock.now += seconds
+
+    monkeypatch.setattr(module, "time", clock)
+    monkeypatch.setattr(module.asyncio, "sleep", sleep)
+    monkeypatch.setattr(module, "_cooldowns", {})
+    monkeypatch.setattr(module, "_cooldown_store", store)
+    monkeypatch.setattr(module, "_consecutive_limits", {})
+    monkeypatch.setattr(module, "_next_rpc", 0)
+    client = AsyncMock()
+    client.post.side_effect = [httpx.Response(200, json={}),
+                               httpx.Response(429, headers={"Retry-After": "3600"}),
+                               httpx.Response(200, json={})]
+    worker = GoogleTransparencyWorker()
+    await worker._atc_rpc(client, "SearchService/SearchCreatives", {})
+    with pytest.raises(module._RateLimited):
+        await worker._atc_rpc(client, "LookupService/GetCreativeById", {})
+    assert clock.now == 1.5
+    module._cooldowns.clear()
+    module.bind_cooldowns(JobStore(store.database_path))
+    assert 3598 <= module.cooldown_seconds() <= 3600
+    with pytest.raises(module._RateLimited):
+        await worker._atc_rpc(client, "SearchService/SearchCreatives", {})
+    assert client.post.await_count == 2
+    clock.now += 3601
+    await worker._atc_rpc(client, "SearchService/SearchCreatives", {})
+    assert client.post.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_rpc_scan_cap_counts_known_and_skips_extra_details(monkeypatch):
+    """500 条是每个地区的扫描上限，已入库的 16 条也占用额度。"""
+    rows = [{"2": f"CR{i}", "3": {"3": {"2": "<div>Recover files</div>"}}} for i in range(520)]
+    pages = [{"1": rows[i:i + 40], "2": str(i + 40)} for i in range(0, 520, 40)]
+    worker = GoogleTransparencyWorker()
+    rpc = AsyncMock(side_effect=pages)
+    monkeypatch.setattr(worker, "_atc_rpc", rpc)
+    detail = AsyncMock()
+    monkeypatch.setattr(GoogleTransparencyWorker, "_atc_detail", detail)
+    result = await worker.run({"keyword": "AR09354817122947039233",
+                               "knownCreativeIDs": [f"CR{i}" for i in range(16)]})
+    assert rpc.await_count == 13 and result.fetchedCount == 484
+    assert result.scanStats["candidates"] == 500 and result.scanStats["known"] == 16
+    detail.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_country_limit_stops_next_region_and_keeps_disclosed_regions(monkeypatch):
+    """详情兜底保留 Google 披露地区，第二地区限流后不再执行第三地区。"""
+    from app.workers.countries import collect_countries
+    from app.workers.google_transparency.worker import _RateLimited
+
+    worker = GoogleTransparencyWorker()
+    rpc = AsyncMock(side_effect=[{"1": [{"2": "CR1"}]}, _RateLimited("HTTP 429")])
+    monkeypatch.setattr(worker, "_atc_rpc", rpc)
+    detail = AsyncMock(return_value={"17": [{"1": 2724}], "5": [{"3": {"2": "<div>Recover files</div>"}}]})
+    monkeypatch.setattr(GoogleTransparencyWorker, "_atc_detail", detail)
+    result = await collect_countries(worker, {"keyword": "AR09354817122947039233",
+                                             "countryCodes": ["US", "JP", "FR"]}, 900)
+    assert result.status == JobStatus.PARTIAL_SUCCESS and result.errorCode == "GOOGLE_RATE_LIMITED"
+    assert result.items[0]["regions"] == ["ES", "US"] and result.scanStats["candidates"] == 1
+    assert rpc.await_count == 2 and detail.await_count == 1
