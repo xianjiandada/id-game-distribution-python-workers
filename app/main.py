@@ -9,6 +9,7 @@ from fastapi import FastAPI, HTTPException, status
 from .callback import JavaCallbackClient
 from .config import settings
 from .custom_youtube import router as custom_youtube_router
+from .google_cooldowns import router as google_cooldowns_router
 from .public_metrics import router as public_metrics_router
 from .models import JobSubmitRequest, JobSubmitResponse
 from .registry import WorkerRegistry
@@ -36,6 +37,7 @@ def create_app() -> FastAPI:
     app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
     app.include_router(custom_youtube_router)
     app.include_router(public_metrics_router)
+    app.include_router(google_cooldowns_router)
     registry = WorkerRegistry()
     registry.register(MetaLibraryWorker())
     registry.register(GoogleTransparencyWorker())

@@ -120,6 +120,11 @@ class JobStore:
                 "SELECT host, untilEpoch FROM google_cooldown WHERE untilEpoch > CAST(strftime('%s','now') AS INTEGER)"
             ).fetchall()
 
+    def clear_google_cooldown(self, host: str) -> bool:
+        """仅清理指定域名的本地冷却，不修改抓取或回调记录。"""
+        with self._connect() as connection:
+            return connection.execute("DELETE FROM google_cooldown WHERE host=?", (host,)).rowcount > 0
+
     def save_google_cooldown(self, host: str, until: float) -> None:
         """重复写入只延长冷却，避免较短的等待时间覆盖已有期限。"""
         with self._connect() as connection:

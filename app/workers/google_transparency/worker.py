@@ -66,6 +66,20 @@ def cooldown_seconds():
     return max(0, math.ceil(max(_cooldowns.values(), default=0) - time.monotonic()))
 
 
+def active_cooldowns() -> dict[str, int]:
+    """按域名返回进程中生效的冷却秒数。"""
+    now = time.monotonic()
+    return {host: math.ceil(until - now) for host, until in _cooldowns.items() if until > now}
+
+
+def reset_cooldown(host: str, store) -> bool:
+    """先提交 SQLite，失败时保留内存状态。与限流登记在同一事件循环中同步执行。"""
+    deleted = store.clear_google_cooldown(host)
+    deadline = _cooldowns.pop(host, None)
+    _consecutive_limits.pop(host, None)
+    return deleted or deadline is not None
+
+
 @asynccontextmanager
 async def _preview_slot(host: str):
     async with _preview_locks.setdefault(host, asyncio.Lock()):
