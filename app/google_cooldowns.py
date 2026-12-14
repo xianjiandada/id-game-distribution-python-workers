@@ -27,7 +27,8 @@ async def list_cooldowns(request: Request) -> dict:
     """并列展示内存和持久化状态，便于发现两者不一致的情况。"""
     memory = active_cooldowns()
     saved = dict(request.app.state.jobs.store.google_cooldowns())
-    return {"googleCooldownSeconds": cooldown_seconds(), "cooldowns": [
+    breaker = request.app.state.jobs.store.breaker_seconds()
+    return {"googleCooldownSeconds": max(cooldown_seconds(), breaker), "breakerSeconds": breaker, "cooldowns": [
         {"host": host, "remainingSeconds": memory.get(host, 0), "untilEpoch": saved.get(host)}
         for host in sorted(memory.keys() | saved.keys())
     ]}
@@ -47,4 +48,4 @@ async def clear_cooldown(body: ResetRequest, request: Request) -> dict:
     logger.warning("Google 冷却重置 host=%s operator=%r reason=%r untilEpoch=%s remainingSeconds=%d cleared=%s",
                    host, body.operator, body.reason, until, remaining, cleared)
     return {"host": host, "cleared": cleared, "previousRemainingSeconds": remaining,
-            "googleCooldownSeconds": cooldown_seconds()}
+            "googleCooldownSeconds": max(cooldown_seconds(), store.breaker_seconds())}

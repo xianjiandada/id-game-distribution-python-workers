@@ -20,6 +20,18 @@ async def alert_callback_failure(settings: Settings, job: JobView, failure: Exce
     message = (f"【素材库预警】Worker 回调 Java 失败\n环境={settings.app_env} worker={job.worker}"
                f"\nrunID={job.runID} queryID={job.queryID} jobID={job.jobID}"
                f"\n抓取状态={job.status.value} fetchedCount={job.fetchedCount}\nCALLBACK_FAILED {reason}")
+    await _send(settings, job, message)
+
+
+async def alert_google_limit(settings: Settings, job: JobView, event: str) -> None:
+    if not settings.feishu_alert_webhook:
+        return
+    message = (f"【Google 素材发现】{event}\n环境={settings.app_env} queryID={job.queryID} runID={job.runID}"
+               f"\n扫描={job.scanStats.get('candidates', 0)} 返回={job.fetchedCount}")
+    await _send(settings, job, message)
+
+
+async def _send(settings: Settings, job: JobView, message: str) -> None:
     try:
         async with httpx.AsyncClient(timeout=5) as client:
             response = await asyncio.wait_for(client.post(

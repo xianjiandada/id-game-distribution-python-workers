@@ -6,7 +6,8 @@ import json
 import logging
 from uuid import uuid4
 
-from .alerts import alert_callback_failure
+from .alerts import alert_callback_failure, alert_google_limit
+from .workers.google_transparency.worker import cooldown_seconds
 from .callback import CallbackSender
 from .config import Settings
 from .models import CallbackPayload, JobStatus, JobSubmitRequest, JobView, WorkerResult, utc_now
@@ -28,6 +29,7 @@ class JobService:
         self.jobs: dict[str, JobView] = {}
         self.sending: set[str] = set()
         self.tasks: dict[str, asyncio.Task] = {}
+        self.google_lock = asyncio.Lock()
         self.semaphore = asyncio.Semaphore(settings.max_concurrent_jobs)
         self.store = store or JobStore(settings.database_path)
 
@@ -60,6 +62,7 @@ class JobService:
     async def _run(self, job_id: str, url: str | None, token: str | None) -> None:
         """执行单个 Worker，并把成功、失败和超时统一转换为回调结果。"""
         job = self.jobs[job_id]
+        alert = None
         try:
             async with self.semaphore:
                 # 排队不计入实际抓取时间。
@@ -67,7 +70,17 @@ class JobService:
                 job.startedAt = utc_now()
                 logger.info("开始任务 runID=%s queryID=%s jobID=%s worker=%s", job.runID, job.queryID, job.jobID, job.worker)
                 worker = self.registry.get(job.worker)
-                if job.worker in {"google_transparency", "meta_library"}:
+                if job.worker == "google_transparency":
+                    async with self.google_lock:
+                        wait = max(cooldown_seconds(), self.store.breaker_seconds())
+                        if wait:
+                            result = WorkerResult(status=JobStatus.FAILED, errorCode="GOOGLE_COOLDOWN",
+                                                  errorMessage=f"Google 本地冷却剩余 {wait} 秒",
+                                                  restrictionType="RATE_LIMITED", scanStats={"cooldown": 1})
+                        else:
+                            result = await collect_countries(worker, job.payload, self.settings.job_timeout_seconds)
+                            alert = self.store.record_google_result(result, cooldown_seconds())
+                elif job.worker == "meta_library":
                     result = await collect_countries(worker, job.payload, self.settings.job_timeout_seconds)
                 else:
                     result = await asyncio.wait_for(worker.run(job.payload), self.settings.job_timeout_seconds)
@@ -83,6 +96,8 @@ class JobService:
             self.store.save_finished(job, payload.model_dump_json(), url, token)
             try:
                 await self.deliver(job_id, job)
+                if alert:
+                    await alert_google_limit(self.settings, job, alert)
             finally:
                 level = logging.ERROR if job.status in (JobStatus.FAILED, JobStatus.TIMEOUT) else logging.INFO
                 logger.log(level, "结束任务 runID=%s queryID=%s jobID=%s worker=%s status=%s fetchedCount=%s errorCode=%s",
@@ -94,6 +109,7 @@ class JobService:
     def _apply_result(job: JobView, result: WorkerResult) -> None:
         """把 Worker 标准结果复制到可查询的任务模型。"""
         job.status = result.status
+        job.processedCreatives = result.processedCreatives
         job.scanStats = result.scanStats
         job.fetchedCount = result.fetchedCount
         job.newCount = result.newCount
@@ -138,7 +154,7 @@ class JobService:
             fetchedCount=job.fetchedCount,
             newCount=job.newCount,
             updatedCount=job.updatedCount,
-            items=job.items,
+            items=job.items, processedCreatives=job.processedCreatives,
             errorCode=job.errorCode,
             errorMessage=job.errorMessage,
             restrictionType=job.restrictionType,

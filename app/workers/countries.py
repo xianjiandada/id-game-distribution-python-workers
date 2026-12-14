@@ -18,6 +18,7 @@ async def collect_countries(worker, payload, timeout):
         raise ValueError("指定搜索链接时请使用链接中的地区")
     scopes = codes or [None]
     pages = []
+    processed = {}
     failures = []
     stats = Counter()
     limited = None
@@ -43,6 +44,12 @@ async def collect_countries(worker, payload, timeout):
         if len(scopes) == 1:
             return result
         stats.update(result.scanStats)
+        # 各地区共用配置级去重。跨地区重复命中时保留最有用的结果。
+        rank = {"FAILED": 0, "NO_MEDIA": 1, "SKIPPED": 2, "SUCCESS": 3}
+        for entry in result.processedCreatives:
+            key = entry["externalAdID"]
+            if key not in processed or rank[entry["status"]] > rank[processed[key]["status"]]:
+                processed[key] = entry
         pages.append(result.items)
         if result.status != JobStatus.SUCCESS:
             failures.append(f"{country}: {result.errorMessage or result.status.value}")
@@ -66,13 +73,16 @@ async def collect_countries(worker, payload, timeout):
             elif limit <= 0 or len(items) < limit:
                 items[key] = item
     status = JobStatus.SUCCESS
+    # 超出整次运行条数的创意不能标为已入库。
+    returned = {item["externalAdID"] for page in pages for item in page}
+    seen = [v for k, v in processed.items() if k in items or k not in returned]
     if limited:
         return WorkerResult(status=JobStatus.PARTIAL_SUCCESS if items else JobStatus.FAILED,
                             items=list(items.values()), fetchedCount=len(items), newCount=len(items),
-                            scanStats=dict(stats), errorCode=limited.errorCode, restrictionType="RATE_LIMITED",
+                            processedCreatives=seen, scanStats=dict(stats), errorCode=limited.errorCode, restrictionType="RATE_LIMITED",
                             errorMessage=limited.errorMessage, restrictionEvidence=limited.restrictionEvidence)
     if failures:
         status = JobStatus.PARTIAL_SUCCESS if items or len(failures) < len(scopes) else last_status
-    return WorkerResult(status=status, scanStats=dict(stats), items=list(items.values()), fetchedCount=len(items), newCount=len(items),
+    return WorkerResult(status=status, processedCreatives=seen, scanStats=dict(stats), items=list(items.values()), fetchedCount=len(items), newCount=len(items),
                         errorCode="COUNTRY_QUERY_FAILED" if failures else None,
                         errorMessage=" | ".join(failures)[:500] or None)

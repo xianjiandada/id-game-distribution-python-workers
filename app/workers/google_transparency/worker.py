@@ -36,6 +36,20 @@ def _count(name: str):
         counts[name] += 1
 
 
+def _processed(item):
+    # 只记录真正返回的创意，429 中断项和数量限制截断项下次仍可采集。
+    fmt = item.get("format")
+    if item.get("mediaUrl") or (fmt == "IMAGE" and item.get("previewImageUrl")):
+        status = "SUCCESS"
+    elif fmt == "TEXT" and not item.get("youtubeVideoId"):
+        status = "SKIPPED"
+    else:
+        status = "NO_MEDIA"
+    last = (item.get("platformData") or {}).get("lastShown")
+    return {"externalAdID": item["externalAdID"], "advertiserID": item.get("advertiserID"),
+            "lastShown": last.get("1") if isinstance(last, dict) else None, "status": status}
+
+
 class _RateLimited(RuntimeError):
     """暂停同一主机的显式请求，下一次调度可以继续。"""
 
@@ -275,6 +289,8 @@ class GoogleTransparencyWorker(BaseWorker):
     async def run(self, payload: dict) -> WorkerResult:
         counts = Counter()
         token = _run_counts.set(counts)
+        unsuccessful = []
+        payload = dict(payload, _unsuccessful=unsuccessful)
         keyword = str(payload.get("keyword") or "").strip()
         rpc = self._is_advertiser_id(keyword)
         result = None
@@ -282,7 +298,8 @@ class GoogleTransparencyWorker(BaseWorker):
             result = await self._run_atc(payload, keyword.upper()) if rpc else await self._search_web(payload, keyword)
             return result
         finally:
-            if result is not None and rpc:
+            if result is not None:
+                result.processedCreatives = unsuccessful + [_processed(item) for item in result.items if item.get("externalAdID")]
                 result.scanStats = {key: counts[key] for key in (
                     "candidates", "old", "known", "skipped", "requests", "lists", "details", "http429", "cooldown"
                 )}
@@ -363,7 +380,7 @@ class GoogleTransparencyWorker(BaseWorker):
                     payload.get("scriptTimeoutMs"), 8000
                 )
                 items, limited = await self._parse_creatives(page, max_results, region, script_timeout_ms,
-                                                            set(payload.get("knownCreativeIDs") or []))
+                                                            set(payload.get("knownCreativeIDs") or []), payload.get("_unsuccessful"))
                 if items is None:
                     return WorkerResult(status=JobStatus.FAILED, errorCode="GOOGLE_CREATIVES_UNREADABLE",
                                         errorMessage="Google 素材卡片未返回可识别的平台素材 ID")
@@ -639,6 +656,10 @@ class GoogleTransparencyWorker(BaseWorker):
                                 preview_status = "network_error"
                         if not _has_content(preview):
                             _count("skipped")
+                            payload.get("_unsuccessful", []).append({
+                                "externalAdID": creative_id, "advertiserID": advertiser_id, "lastShown": last_shown,
+                                "status": "NO_MEDIA" if preview_status == 200 else "FAILED",
+                            })
                             logger.info("跳过空素材 queryID=%s advertiserID=%s creativeID=%s previewStatus=%s", payload.get("queryID"), advertiser_id, creative_id, preview_status)
                             continue
                         # 仅在列表未提供预览时由 _atc_preview_urls 查详情，复用其中的地区。
@@ -710,7 +731,7 @@ class GoogleTransparencyWorker(BaseWorker):
 
     @staticmethod
     async def _parse_creatives(
-        page, max_results: int | None, region: str, script_timeout_ms: int, known_ids=None
+        page, max_results: int | None, region: str, script_timeout_ms: int, known_ids=None, unsuccessful=None
     ) -> tuple[list[dict] | None, str | None]:
         """从素材卡片的无障碍标签、预览脚本和嵌套广告 iframe 提取素材。"""
         advertiser = ""
@@ -810,6 +831,9 @@ class GoogleTransparencyWorker(BaseWorker):
                     media_url = None
                 if not _has_content(dict(preview, mediaUrl=media_url, previewImageUrl=preview_image_url)):
                     _count("skipped")
+                    if not limited and unsuccessful is not None:
+                        unsuccessful.append({"externalAdID": record["creative_id"], "advertiserID": advertiser_id,
+                                             "status": "FAILED" if preview.get("previewStatus") != 200 else "NO_MEDIA"})
                     logger.info("跳过空素材 advertiserID=%s creativeID=%s", advertiser_id, record["creative_id"])
                     continue
                 platform_data = {

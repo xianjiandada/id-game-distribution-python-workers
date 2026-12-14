@@ -55,7 +55,7 @@ def create_app() -> FastAPI:
         """列出当前进程已经注册的 Worker 名称。"""
         google_busy = any(job.worker == "google_transparency" and job.finishedAt is None
                           for job in app.state.jobs.jobs.values())
-        return {"workers": registry.names(), "googleCooldownSeconds": cooldown_seconds(), "googleBusy": google_busy}
+        return {"workers": registry.names(), "googleCooldownSeconds": max(cooldown_seconds(), app.state.jobs.store.breaker_seconds()), "googleBusy": google_busy}
 
     @app.post("/jobs", response_model=JobSubmitResponse, status_code=status.HTTP_202_ACCEPTED)
     async def submit_job(request: JobSubmitRequest) -> JobSubmitResponse:

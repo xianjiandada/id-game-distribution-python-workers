@@ -3,6 +3,8 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 import json
+import math
+import time
 import sqlite3
 from pathlib import Path
 
@@ -72,6 +74,12 @@ class JobStore:
                     finishedAt TEXT
                 );
                 -- Google 提供的冷却期限需跨重启保留，使用 Unix 秒。
+                CREATE TABLE IF NOT EXISTS google_breaker (
+                    id INTEGER PRIMARY KEY CHECK (id=1),
+                    failures INTEGER NOT NULL,
+                    untilEpoch REAL NOT NULL
+                );
+                INSERT OR IGNORE INTO google_breaker VALUES (1,0,0);
                 CREATE TABLE IF NOT EXISTS google_cooldown (
                     host TEXT PRIMARY KEY, untilEpoch REAL NOT NULL
                 );
@@ -112,6 +120,35 @@ class JobStore:
             ):
                 if name not in columns:
                     connection.execute(f"ALTER TABLE worker_job ADD COLUMN {name} {definition}")
+
+    def breaker_seconds(self) -> int:
+        with self._connect() as db:
+            until = db.execute("SELECT untilEpoch FROM google_breaker WHERE id=1").fetchone()[0]
+        return max(0, math.ceil(until - time.time()))
+
+    def record_google_result(self, result, host_wait: int) -> str | None:
+        """只累计真实 429 且无结果的轮次。到期允许试跑，正常完成才通知恢复。"""
+        limited = result.scanStats.get("http429", 0) > 0
+        if not limited and result.status.value != "SUCCESS":
+            return None
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            failures, until = db.execute("SELECT failures,untilEpoch FROM google_breaker WHERE id=1").fetchone()
+            now = time.time()
+            if until > now:
+                return None
+            if not limited or result.items:
+                # 部分成功会打断连续失败，但需等真正完成后才发送恢复消息。
+                db.execute("UPDATE google_breaker SET failures=0,untilEpoch=? WHERE id=1", (until if limited else 0,))
+                return "恢复" if until and not limited else None
+            failures += 1
+            hours = (0, 0, 2, 6, 24)[min(4, failures)]
+            wait = max(host_wait, hours * 3600)
+            db.execute("UPDATE google_breaker SET failures=?,untilEpoch=? WHERE id=1",
+                       (failures, now + wait if hours else until))
+            if 2 <= failures <= 4:
+                return f"连续 {failures} 轮 HTTP 429 且无结果，暂停 {wait} 秒"
+        return None
 
     def google_cooldowns(self):
         """读取仍在生效的域名冷却。"""
