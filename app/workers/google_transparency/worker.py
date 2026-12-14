@@ -129,6 +129,11 @@ def _has_content(preview: dict) -> bool:
     ))
 
 
+def _is_preview_label(text: str) -> bool:
+    """Google 的 VAST 模板会用固定 AdTitle 标记视频格式，不能当作广告主文案。"""
+    return " ".join(text.split()).casefold() == "google responsive display ad video"
+
+
 class _InlineAd(HTMLParser):
     """Read only visible ad text and links from an ATC inline HTML variant."""
 
@@ -159,7 +164,7 @@ class _InlineAd(HTMLParser):
             self.hidden -= 1
 
     def handle_data(self, data):
-        if not self.hidden and data.strip():
+        if not self.hidden and data.strip() and not _is_preview_label(data):
             self.parts.append(" ".join(data.split()))
 
     def fields(self):
@@ -493,8 +498,10 @@ class GoogleTransparencyWorker(BaseWorker):
                 pass  # Malformed markup can coexist with usable JSON fields and media.
             texts.extend(value for value in parser.texts if value not in texts)
         preview_text = "\n".join(texts[:20]) or None
-        parsed = cls._parse_preview_text(preview_text)
-        copy_text = "\n".join(texts[:10])[:4000] or None
+        # 原始预览留作溯源，过滤后再限量，避免模板标题占用真实文案的位置。
+        ad_texts = [text for text in texts if not _is_preview_label(text)]
+        parsed = cls._parse_preview_text("\n".join(ad_texts[:20]))
+        copy_text = "\n".join(ad_texts[:10])[:4000] or None
         video_id = cls._extract_youtube_video_id(decoded)
         video_match = re.search(r"(?:(?:https?:)?//)[^\"'<>\s]+googlevideo\.com/videoplayback\?[^\"'<>\s]+", decoded, re.I)
         image_match = re.search(r"(?:(?:https?:)?//)(?:i\d*\.ytimg\.com/|tpc\.googlesyndication\.com/simgad/|lh\d+\.googleusercontent\.com/)[^\"'<>\s]+", decoded, re.I)
@@ -503,7 +510,7 @@ class GoogleTransparencyWorker(BaseWorker):
         return {
             "previewText": preview_text,
             "landingUrl": _landing_url(decoded),
-            "productName": app_name or parsed["productName"],
+            "productName": app_name if app_name and not _is_preview_label(app_name) else parsed["productName"],
             "packageName": package_name or parsed["packageName"],
             "copyText": copy_text or parsed["copyText"],
             "mediaUrl": media_url if video_id else (media_url or image_url),
@@ -797,8 +804,6 @@ class GoogleTransparencyWorker(BaseWorker):
                 preview_image_url = GoogleTransparencyWorker._normalize_media_url(preview["previewImageUrl"])
                 if is_video and media_url == preview_image_url:
                     media_url = None
-                if not preview.get("copyText") and preview.get("productName"):
-                    preview["copyText"] = preview["productName"]
                 if not _has_content(dict(preview, mediaUrl=media_url, previewImageUrl=preview_image_url)):
                     _count("skipped")
                     logger.info("跳过空素材 advertiserID=%s creativeID=%s", advertiser_id, record["creative_id"])
@@ -1081,7 +1086,7 @@ class GoogleTransparencyWorker(BaseWorker):
     def _parse_preview_text(text: str | None) -> dict[str, str | None]:
         """从 Google 广告预览可见文案提取产品名、包名和描述，无法确认时保留空值。"""
         lines = [re.sub(r"\s+", " ", line).strip() for line in (text or "").splitlines()]
-        lines = [line for line in lines if line]
+        lines = [line for line in lines if line and not _is_preview_label(line)]
         ignored = {
             "install", "instalar", "安装", "learn more", "了解详情", "sponsored",
             "visit advertiser", "skip", "×", "⋮", "downloads", "game_casual",
