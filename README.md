@@ -1,5 +1,7 @@
 # id-game-distribution-python-workers
 
+本机生产使用独立 Windows 服务（13372）与 Cloudflare Tunnel。开发使用 13371。更新代码请参阅 [Windows 生产部署与更新](docs/Windows生产Worker.md)。
+
 可扩展的 Python Worker 服务，负责承接需要 Python 运行时的素材抓取、网页自动化和数据处理任务。
 
 ## 当前能力

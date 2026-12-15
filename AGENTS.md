@@ -1,3 +1,9 @@
+## 本机生产 Worker
+
+- 本机生产运行在独立 Windows 服务 `Mar2GameWorker`（13372），仓库开发用 13371。详见 [Windows 生产部署与更新](docs/Windows生产Worker.md)。
+- 在这台生产电脑上完成 Worker 运行代码或依赖调整后，按任务要求测试、提交并用 `scripts/deploy_windows.py --apply` 同步已验证的提交，核对版本、服务、隧道和队列。用户明确要求不发布或只分析时遵循当次要求。队列忙时等待空闲，不强制重启。
+- 保留生产配置、凭据、SQLite 和日志。无需同步纯文档改动。交付时明确区分代码提交、本机部署和远程 Java 发布状态。
+
 <!-- gitnexus:start -->
 # GitNexus — Code Intelligence
 

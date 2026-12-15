@@ -6,7 +6,7 @@ import json
 import logging
 from uuid import uuid4
 
-from .alerts import alert_callback_failure, alert_google_limit
+from .alerts import ManagerCallbackAlerts, alert_google_limit
 from .workers.google_transparency.worker import cooldown_seconds
 from .callback import CallbackSender
 from .config import Settings
@@ -25,6 +25,7 @@ class JobService:
         """初始化宿主依赖和每个进程的任务运行状态。"""
         self.registry = registry
         self.callback = callback
+        self.callback_alerts = ManagerCallbackAlerts(settings)
         self.settings = settings
         self.jobs: dict[str, JobView] = {}
         self.sending: set[str] = set()
@@ -171,10 +172,12 @@ class JobService:
         self.sending.add(job_id)
         try:
             payload = CallbackPayload.model_validate_json(row["body"])
-            if row["token"]:
-                await self.callback.send(payload, row["url"], row["token"])
-            else:
-                await self.callback.send(payload, row["url"])
+            context = f"素材发现 worker={payload.worker} 抓取状态={payload.status.value} fetchedCount={payload.fetchedCount}"
+            async with self.callback_alerts.watch(row["url"], payload.runID, job_id, context, payload.queryID):
+                if row["token"]:
+                    await self.callback.send(payload, row["url"], row["token"])
+                else:
+                    await self.callback.send(payload, row["url"])
             self.store.acknowledged(job_id)
         except Exception as exc:  # 回调失败不覆盖原始 Worker 结果
             self.store.retry_later(job_id)
@@ -185,7 +188,6 @@ class JobService:
                          job.runID, job.queryID, job.jobID, type(exc).__name__)
             job.errorCode = job.errorCode or "CALLBACK_FAILED"
             job.errorMessage = job.errorMessage or str(exc)[:500]
-            await alert_callback_failure(self.settings, job, exc)
         finally:
             self.sending.discard(job_id)
 

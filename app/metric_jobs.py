@@ -11,7 +11,7 @@ import httpx
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from .alerts import _send
+from .alerts import ManagerCallbackAlerts, _send
 from .config import Settings
 from .models import JobView, utc_now
 from .public_metrics import sample
@@ -50,6 +50,7 @@ class MetricJobs:
     def __init__(self, store: JobStore, settings: Settings):
         self.store = store
         self.settings = settings
+        self.callback_alerts = ManagerCallbackAlerts(settings)
         self.tasks: dict[str, asyncio.Task] = {}
 
     def submit(self, req: MetricRequest):
@@ -129,7 +130,10 @@ class MetricJobs:
                 raw = encode(batch)
                 body = dict(worker="public_metrics", runID=int(row["runID"]), jobID=job_id,
                             media=CHANNELS[platform][0], status="RUNNING", batch=raw)
-                await self.send(row["url"], row["token"], body)
+                context = (f"公开指标 {platform} 批次={batch['offset'] // BATCH_SIZE + 1} "
+                           f"已处理={batch['processed']}/{batch['total']}")
+                async with self.callback_alerts.watch(row["url"], row["runID"], job_id, context):
+                    await self.send(row["url"], row["token"], body)
                 saved = batch["processed"] - batch["missing"] - batch["failed"]
                 log.info("公开指标已确认 runID=%s platform=%s 批次=%s 已处理=%s/%s 已入库=%s 未披露=%s 失败=%s",
                          row["runID"], platform, batch["offset"] // BATCH_SIZE + 1, batch["processed"],
