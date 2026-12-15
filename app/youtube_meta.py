@@ -112,20 +112,57 @@ def _view_count(value: Any) -> int | None:
     return int(digits) if re.fullmatch(r"[0-9]{1,18}", digits) else None
 
 
+def video_status(player: dict) -> int | None:
+    """仅识别播放器给出的明确结论。登录验证、通用不可用和网络异常不改变状态。"""
+    status = player.get("playabilityStatus") or {}
+    if not isinstance(status, dict):
+        return None
+    if status.get("status") == "OK":
+        return 0
+    if status.get("status") not in ("ERROR", "UNPLAYABLE", "LOGIN_REQUIRED"):
+        return None
+    reason = str(status.get("reason") or "").casefold()
+    if any(term in reason for term in (
+        "this video has been removed for violating", "this video has been removed by the uploader",
+        "this video has been deleted by the uploader", "account associated with this video has been terminated",
+        "该视频已被上传者移除", "此视频已被上传者删除",
+    )) or ("违反" in reason and "已被移除" in reason):
+        return 2
+    if any(term in reason for term in (
+        "private video", "this video is private", "not available in your country",
+        "not made this video available in your country", "此视频为私享视频", "私享视频", "私人视频",
+        "您所在的国家/地区无法观看",
+    )):
+        return 1
+    return None
+
+
+def youtube_observation(metadata):
+    point = observation([reading("YOUTUBE_VIEWS", (metadata or {}).get("view_count"), failed=metadata is None)])
+    if metadata and metadata.get("youtubeStatus") is not None:
+        point["youtubeStatus"] = metadata["youtubeStatus"]
+    return point
+
+
 def _fetch_sync(video_id: str) -> dict[str, Any] | None:
     """读取原视频播放器公开的累计播放量，保留仅有标题的部分结果。"""
     try:
-        response = httpx.get(youtube_video_url(video_id), headers={"User-Agent": "Mozilla/5.0"},
+        response = httpx.get(youtube_video_url(video_id), headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en-US"},
                              timeout=12, follow_redirects=True)
-        if response.status_code == 429:
+        if response.status_code in (403, 429):
             return None
         if response.is_success:
             marker = re.search(r"\bytInitialPlayerResponse\s*=\s*", response.text)
             if marker:
                 player, _ = json.JSONDecoder().raw_decode(response.text, marker.end())
                 details = player.get("videoDetails") if isinstance(player, dict) else None
+                state = video_status(player) if isinstance(player, dict) else None
+                if isinstance(details, dict) and details.get("videoId") not in (None, video_id):
+                    return None
+                if state in (1, 2):
+                    return {"youtubeStatus": state}
                 if isinstance(details, dict) and details.get("videoId") == video_id:
-                    return {"title": details.get("title"), "view_count": _view_count(details.get("viewCount")),
+                    return {"youtubeStatus": state, "title": details.get("title"), "view_count": _view_count(details.get("viewCount")),
                             "duration_seconds": _view_count(details.get("lengthSeconds")) or None}
     except (httpx.HTTPError, ValueError):
         pass
@@ -185,8 +222,7 @@ async def enrich(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     async def fetch(video_id: str):
         async with semaphore:
             metadata = await asyncio.to_thread(_fetch_sync, video_id)
-            point = reading("YOUTUBE_VIEWS", (metadata or {}).get("view_count"), failed=metadata is None)
-            return video_id, metadata, observation([point])
+            return video_id, metadata, youtube_observation(metadata)
 
     fetched = await asyncio.gather(*(fetch(video_id) for video_id in ids))
     points = {}

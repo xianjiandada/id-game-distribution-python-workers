@@ -39,7 +39,10 @@ def _count(name: str):
 def _processed(item):
     # 只记录真正返回的创意，429 中断项和数量限制截断项下次仍可采集。
     fmt = item.get("format")
-    if item.get("mediaUrl") or (fmt == "IMAGE" and item.get("previewImageUrl")):
+    state = (item.get("publicMetrics") or {}).get("youtubeStatus")
+    if state == 2:
+        status = "REMOVED"
+    elif item.get("mediaUrl") or (fmt == "IMAGE" and item.get("previewImageUrl")):
         status = "SUCCESS"
     elif fmt == "TEXT" and not item.get("youtubeVideoId"):
         status = "SKIPPED"

@@ -25,11 +25,19 @@ CHANNELS = {"youtube": ("GOOGLE_TRANSPARENCY_WEB", "YOUTUBE_VIEWS"),
             "facebook": ("META_LIBRARY_WEB", "META_REACH_EU")}
 
 
+def _saved(batch):
+    return (batch["processed"] - batch["missing"] - batch["failed"]
+            - batch.get("temporary", 0) - batch.get("removed", 0))
+
+
 class MetricRequest(BaseModel):
     jobID: str = Field(pattern=r"^[0-9a-f]{32}$")
     runID: int = Field(gt=0)
     platform: Literal["youtube", "facebook"]
     subjects: list[str] = Field(min_length=1)
+    # Quartz 已按视频 ID 去重并排除的数量，仅用于运行摘要，不计入本轮应采数。
+    skippedRemoved: int = Field(default=0, ge=0)
+    skippedTemporary: int = Field(default=0, ge=0)
     callbackToken: str = Field(min_length=32, max_length=128, repr=False)
 
 
@@ -60,6 +68,7 @@ class MetricJobs:
         subjects = list(dict.fromkeys(req.subjects))
         job_id = req.jobID
         batch = dict(total=len(subjects), offset=0, processed=0, missing=0, failed=0,
+                     skippedRemoved=req.skippedRemoved, skippedTemporary=req.skippedTemporary,
                      readings=[], previous=digest(f"{job_id}:{len(subjects)}"))
         with self.store._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -134,16 +143,16 @@ class MetricJobs:
                            f"已处理={batch['processed']}/{batch['total']}")
                 async with self.callback_alerts.watch(row["url"], row["runID"], job_id, context):
                     await self.send(row["url"], row["token"], body)
-                saved = batch["processed"] - batch["missing"] - batch["failed"]
+                saved = _saved(batch)
                 log.info("公开指标已确认 runID=%s platform=%s 批次=%s 已处理=%s/%s 已入库=%s 未披露=%s 失败=%s",
                          row["runID"], platform, batch["offset"] // BATCH_SIZE + 1, batch["processed"],
                          len(targets), saved, batch["missing"], batch["failed"])
                 if batch["processed"] == len(targets) or batch.get("stopped"):
                     job = self.finish(row, batch, saved)
-                    if self.settings.feishu_alert_webhook and (not saved or batch.get("stopped")):
+                    if self.settings.feishu_alert_webhook and ((not saved and (batch["failed"] or batch["missing"])) or batch.get("stopped")):
                         await _send(self.settings, job, f"【公开指标采样异常】{platform} runID={job.runID} {job.errorMessage}")
                     return
-                batch.update(offset=end, readings=[], previous=digest(raw))
+                batch.update(offset=end, readings=[], availability=[], previous=digest(raw))
                 self.checkpoint(job_id, batch, confirmed=True)
         except Exception as exc:
             code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
@@ -160,7 +169,12 @@ class MetricJobs:
         try:
             obs = await asyncio.wait_for(sample(platform, subject), timeout=100)
             value = next(v for v in obs["values"] if v["code"] == CHANNELS[platform][1])
-            if value["status"] == "UNDISCLOSED":
+            state = obs.get("youtubeStatus") if platform == "youtube" else None
+            if state in (1, 2) or (state == 0 and value["status"] == "UNDISCLOSED"):
+                batch.setdefault("availability", []).append(dict(subject=subject, checkedAt=obs["checkedAt"], status=state))
+                key = {0: "missing", 1: "temporary", 2: "removed"}[state]
+                batch[key] = batch.get(key, 0) + 1
+            elif value["status"] == "UNDISCLOSED":
                 batch["missing"] += 1
             elif value["status"] in ("OK", "RANGE", "TEXT"):
                 batch["readings"].append(dict(subject=subject, checkedAt=obs["checkedAt"], values=[value]))
@@ -176,7 +190,7 @@ class MetricJobs:
                        (encode(batch), job_id))
             if confirmed:
                 db.execute("UPDATE worker_job SET fetchedCount=? WHERE jobID=?",
-                           (batch["processed"] - batch["failed"] - batch["missing"], job_id))
+                           (_saved(batch), job_id))
 
     async def send(self, url, token, body):
         async with httpx.AsyncClient(timeout=httpx.Timeout(90, connect=10)) as client:
@@ -186,11 +200,14 @@ class MetricJobs:
                 raise ValueError("指标回执未确认")
 
     def finish(self, row, batch, saved):
-        status = "SUCCESS" if saved == batch["total"] else "PARTIAL_SUCCESS" if saved else "FAILED"
+        handled = saved + batch.get("removed", 0) + batch.get("temporary", 0)
+        status = "SUCCESS" if handled == batch["total"] else "PARTIAL_SUCCESS" if handled else "FAILED"
         now = utc_now()
         summary = (f"应采 {batch['total']}，已入库 {saved}，未披露 {batch['missing']}，失败 {batch['failed']}，"
                    f"未处理 {batch['total'] - batch['processed']}")
-        if not saved:
+        if row["keyword"] == "youtube":
+            summary += f"，已下架 {batch.get('removed', 0)}，暂不可用 {batch.get('temporary', 0)}"
+        if not handled:
             log.error("公开指标全部无有效读数 runID=%s %s", row["runID"], summary)
         job = JobView(jobID=row["jobID"], runID=row["runID"], worker="public_metrics", keyword=row["keyword"],
                       status=status, payload={}, fetchedCount=saved, errorMessage=summary,

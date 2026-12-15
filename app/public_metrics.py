@@ -8,8 +8,8 @@ import json
 from fastapi import APIRouter, HTTPException
 from playwright.async_api import Error as BrowserError, async_playwright
 
-from .metric_reading import meta_readings, observation, reading
-from .youtube_meta import _fetch_sync, youtube_video_url
+from .metric_reading import meta_readings, observation
+from .youtube_meta import _fetch_sync, youtube_observation, youtube_video_url
 from .workers.meta_library.public_ad import json_documents
 
 router = APIRouter(prefix="/public-metrics")
@@ -107,8 +107,7 @@ async def sample(platform: str, subject: str):
     if platform == "youtube" and youtube_video_url(subject):
         async with _slots:
             metadata = await asyncio.to_thread(_fetch_sync, subject)
-        return observation([reading("YOUTUBE_VIEWS", (metadata or {}).get("view_count"),
-                                    failed=metadata is None)])
+        return youtube_observation(metadata)
     if platform == "facebook" and re.fullmatch(r"[0-9]{1,30}", subject):
         return observation(await meta_values(subject))
     raise HTTPException(400, "平台或素材标识无效")
