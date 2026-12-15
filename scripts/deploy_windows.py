@@ -1,4 +1,4 @@
-"""本机生产发布。默认只比较 HEAD，显式 --apply 才更新 Windows 服务。"""
+"""本机生产发布。默认仅预检，用户确认后用 --apply 指定已确认的完整提交号。"""
 import argparse
 import io
 import sqlite3
@@ -74,12 +74,17 @@ def switch(stage, backup):
         raise
 
 
-def deploy_windows(apply):
+def deploy_windows(approved_commit=None):
     if git("status", "--porcelain", "--untracked-files=all", "--", "app", "requirements.txt"):
         raise RuntimeError("app 或 requirements.txt 存在未提交变更，停止发布")
     rev = git("rev-parse", "HEAD").decode().strip()
+    apply = approved_commit is not None
+    if apply and approved_commit != rev:
+        raise RuntimeError("提交号缺失或与 HEAD 不一致，请重新预检并向用户确认本次发布版本")
+    marker = LIVE / "release-commit.txt"
+    print("生产版本", marker.read_text(encoding="ascii").strip() if marker.exists() else "未记录")
     archive = git("archive", "--format=zip", rev, "--", "app", "requirements.txt")
-    with tempfile.TemporaryDirectory(dir=LIVE, prefix="stage-") as tmp:
+    with tempfile.TemporaryDirectory(dir=LIVE if apply else None, prefix="stage-") as tmp:
         stage = Path(tmp)
         # Python 3.13 的临时目录默认只允许管理员、所有者及 SYSTEM 访问。
         # 在解压前给 LocalService 只读执行权限，确保目录改名后仍能启动服务。
@@ -95,6 +100,7 @@ def deploy_windows(apply):
         print(f"HEAD {rev}，差异 {len(changes)} 个文件", *changes, sep="\n")
         health()
         if not apply:
+            print("仅预检，未发布。存在运行差异时请先向用户确认该版本。")
             return
         if changes:
             if Path("requirements.txt") in changes:
@@ -110,10 +116,10 @@ def deploy_windows(apply):
             print("运行目录与 HEAD 一致，跳过重启")
         if files(LIVE) != new:
             raise RuntimeError("发布后文件校验失败")
-        (LIVE / "release-commit.txt").write_text(rev + "\n", encoding="ascii")
+        marker.write_text(rev + "\n", encoding="ascii")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--apply", action="store_true", help="同步已提交代码到本机生产服务")
+    parser.add_argument("--apply", metavar="APPROVED_COMMIT", help="用户确认发布的完整 Git 提交号")
     deploy_windows(parser.parse_args().apply)

@@ -36,17 +36,21 @@ api-worker-pc.mar2game.com
 
 两个服务均以 LocalService 身份自动启动。Worker 实际启动命令为 `venv\Scripts\python.exe -B -u -m app --env-file production.env`。隧道独立运行，普通代码发布无需重启隧道。生产虚拟环境、浏览器、日志分别在 `venv`、`browsers`、`logs`。保留服务配置、隧道凭据及加密飞书配置，禁止用仓库环境文件覆盖它们或将其提交。
 
-## 提交后同步本机生产
+## 先预检，确认后再发布
 
-开发环境完成测试和 Git 提交后，在这台机器上用管理员 PowerShell 执行。脚本只读取 Git HEAD 中的 `app/` 和 `requirements.txt`，不依赖远程推送。提交本身不会触发发布。
+开发完成并通过测试后，Codex 先预检，在对话中说明当前生产版本、候选提交、待发变更、测试和重启影响，主动询问是否发布。只有用户明确同意本次版本，才执行发布。暂缓或未回复时维持生产现状。开发、提交、推送均不会自动上线。
 
 ```powershell
 Set-Location 'D:\IDEAWorkSpace\learn\id-game-distribution-python-workers'
 $python = 'D:\Mar2Game\worker-production\windows\venv\Scripts\python.exe'
 # 比对当前提交和本机生产，查看健康状态
 & $python -B scripts\deploy_windows.py
-# 发布已验证的提交，失败时检查输出
-& $python -B scripts\deploy_windows.py --apply
+```
+
+确认后由 Codex 使用预检时记录的完整提交号执行下列命令。用户只需在对话中确认，无需复制提交号。脚本校验版本，无法自行读取对话授权。预检后 HEAD 改变时重新预检、测试和确认。
+
+```powershell
+& $python -B scripts\deploy_windows.py --apply '<已确认的完整提交号>'
 if ($LASTEXITCODE -ne 0) { throw 'Worker 发布未完成' }
 Get-Content 'D:\Mar2Game\worker-production\windows\release-commit.txt'
 ```

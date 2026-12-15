@@ -1,10 +1,53 @@
 """使用临时目录和服务替身，禁止操作本机生产服务。"""
 import sqlite3
+import subprocess
+import sys
 from unittest.mock import Mock, call
 
 import pytest
 
 from scripts import deploy_windows as deploy
+
+
+def test_apply_requires_revision(tmp_path):
+    run = subprocess.run([sys.executable, deploy.__file__, "--apply"], cwd=tmp_path, capture_output=True)
+    assert run.returncode == 2 and b"--apply" in run.stderr
+
+
+@pytest.mark.parametrize("revision", ["", "a"*7, "b"*40, True])
+def test_wrong_revision_stops_before_deploy(tmp_path, monkeypatch, revision):
+    monkeypatch.setattr(deploy, "LIVE", tmp_path)
+    monkeypatch.setattr(deploy, "git", Mock(side_effect=[b"", b"a"*40]))
+    with pytest.raises(RuntimeError, match="HEAD"):
+        deploy.deploy_windows(revision)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("approved", [False, True])
+def test_preview_or_approved_release(tmp_path, monkeypatch, approved):
+    import io
+    import zipfile
+
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        archive.writestr("app/__main__.py", "pass")
+        archive.writestr("requirements.txt", "")
+    (tmp_path / "requirements.txt").write_text("")
+    monkeypatch.setattr(deploy, "LIVE", tmp_path)
+    monkeypatch.setattr(deploy, "git", Mock(side_effect=[b"", b"a"*40, data.getvalue()]))
+    monkeypatch.setattr(deploy, "health", Mock())
+    monkeypatch.setattr(deploy.subprocess, "run", Mock())
+    monkeypatch.setattr(deploy, "switch", Mock(side_effect=lambda stage, backup:
+                        (stage / "app").rename(tmp_path / "app")))
+    deploy.deploy_windows("a"*40 if approved else None)
+    marker = tmp_path / "release-commit.txt"
+    if approved:
+        deploy.switch.assert_called_once()
+        assert marker.read_text().strip() == "a"*40
+    else:
+        deploy.switch.assert_not_called()
+        deploy.subprocess.run.assert_not_called()
+        assert not marker.exists()
 
 
 @pytest.mark.parametrize("scenario", ["success", "busy", "pending", "late", "unhealthy"])
