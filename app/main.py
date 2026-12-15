@@ -11,6 +11,7 @@ from .config import settings
 from .custom_youtube import router as custom_youtube_router
 from .google_cooldowns import router as google_cooldowns_router
 from .public_metrics import router as public_metrics_router
+from .metric_jobs import MetricJobs, router as metric_jobs_router
 from .models import JobSubmitRequest, JobSubmitResponse
 from .registry import WorkerRegistry
 from .service import JobService
@@ -24,9 +25,13 @@ def create_app() -> FastAPI:
     async def lifespan(app: FastAPI):
         bind_cooldowns(app.state.jobs.store)
         recovery = asyncio.create_task(app.state.jobs.recover())
+        metric_recovery = asyncio.create_task(app.state.metrics.recover())
         try:
             yield
         finally:
+            metric_recovery.cancel()
+            await asyncio.gather(metric_recovery, return_exceptions=True)
+            await app.state.metrics.close()
             recovery.cancel()
             with suppress(asyncio.CancelledError):
                 await recovery
@@ -37,12 +42,14 @@ def create_app() -> FastAPI:
     app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
     app.include_router(custom_youtube_router)
     app.include_router(public_metrics_router)
+    app.include_router(metric_jobs_router)
     app.include_router(google_cooldowns_router)
     registry = WorkerRegistry()
     registry.register(MetaLibraryWorker())
     registry.register(GoogleTransparencyWorker())
     app.state.registry = registry
     app.state.jobs = JobService(registry, JavaCallbackClient(settings), settings)
+    app.state.metrics = MetricJobs(app.state.jobs.store, settings)
 
     @app.get("/health")
     @app.post("/health")

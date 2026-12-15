@@ -253,6 +253,8 @@ class JobStore:
         with self._connect() as db:
             return [row[0] for row in db.execute(
                 "SELECT jobID FROM worker_callback WHERE nextAttempt<=strftime('%s','now') "
+                "AND NOT EXISTS (SELECT 1 FROM worker_job j WHERE j.jobID=worker_callback.jobID "
+                "AND j.worker='public_metrics') "
                 "ORDER BY nextAttempt,jobID LIMIT 16")]
 
     def envelope(self, job_id: str):
