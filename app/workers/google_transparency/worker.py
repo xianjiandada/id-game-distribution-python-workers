@@ -184,7 +184,7 @@ def _landing_url(source: str) -> str | None:
 
 def _has_content(preview: dict) -> bool:
     return any(str(preview.get(key) or "").strip() for key in (
-        "mediaUrl", "previewImageUrl", "youtubeVideoId", "copyText", "landingUrl",
+        "mediaUrl", "previewImageUrl", "youtubeVideoId", "copyText", "description", "landingUrl",
     ))
 
 
@@ -234,12 +234,22 @@ class _InlineAd(HTMLParser):
 class _MarkedCopy(HTMLParser):
     """Collect only explicitly labelled OCH and VAST copy inside a preview script."""
 
+    TARGETS = {
+        "ochAppName": "appName", "ochEndCardAppName": "endCardAppName",
+        "ochBody": "body", "ochHeadline": "headline", "ochTitle": "headline",
+        "ochDescription": "description", "ochDeveloperName": "developerName",
+        "ochAppCategory": "appCategory", "ochButton": "ctaText",
+    }
+
     def __init__(self):
         super().__init__()
         self.tag = None
         self.depth = 0
         self.parts = []
         self.texts = []
+        self.values = {}
+        self.field = None
+        self.label_depth = 0
         self.hidden = 0
 
     def handle_starttag(self, tag, attrs):
@@ -248,20 +258,28 @@ class _MarkedCopy(HTMLParser):
         if self.hidden:
             return
         if self.tag:
+            if tag == "div" and (self.label_depth or "metadata-label" in (dict(attrs).get("class") or "").split()):
+                self.label_depth += 1
+                return
+            if self.label_depth:
+                return
             if tag == self.tag:
                 self.depth += 1
             if tag == "br":
                 self.parts.append(" ")
             return
-        targets = (dict(attrs).get("data-asoch-targets") or "").split()
-        if tag in {"adtitle", "description"} or (
-            tag in {"div", "span"} and {"ochTitle", "ochDescription", "ochHeadline", "ochAppName"}.intersection(targets)
-        ):
+        # 实际视频模板使用 <a data-asoch-targets="ad0,ochBody">，内部可嵌套 div/span。
+        targets = re.split(r"[,\s]+", dict(attrs).get("data-asoch-targets") or "")
+        field = {"adtitle": "headline", "description": "description"}.get(tag)
+        if tag in {"div", "span", "a", "button"}:
+            field = next((self.TARGETS[t] for t in targets if t in self.TARGETS), None)
+        if field:
+            self.field = field
             self.tag, self.depth = tag, 1
             self.parts = []
 
     def handle_data(self, data):
-        if self.tag and not self.hidden:
+        if self.tag and not self.hidden and not self.label_depth:
             self.parts.append(data)
 
     def handle_endtag(self, tag):
@@ -269,13 +287,53 @@ class _MarkedCopy(HTMLParser):
             if tag in {"script", "style", "template"}:
                 self.hidden -= 1
             return
+        if self.label_depth:
+            if tag == "div":
+                self.label_depth -= 1
+            return
         if tag == self.tag:
             self.depth -= 1
             if not self.depth:
                 value = " ".join("".join(self.parts).split())
-                if value and not re.match(r"(?:https?:)?//", value, re.I) and value not in self.texts:
-                    self.texts.append(value[:4000])
+                if value and not re.match(r"(?:https?:)?//", value, re.I):
+                    value = value[:4000]
+                    if self.field in {"body", "headline", "description"} and value not in self.texts:
+                        self.texts.append(value)
+                    placeholder = {"developerName": "developer", "appCategory": "category"}.get(self.field)
+                    if not _is_preview_label(value) and value.casefold() != placeholder:
+                        previous = self.values.get(self.field)
+                        if not previous or (previous.endswith(("…", "...")) and not value.endswith(("…", "..."))):
+                            self.values[self.field] = value
                 self.tag = None
+
+    @classmethod
+    def read(cls, markup):
+        parser = cls()
+        markup = re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", markup, flags=re.S)
+        try:
+            parser.feed(markup.replace(r'\"', '"').replace(r"\'", "'"))
+            parser.close()
+        except (AssertionError, ValueError):
+            pass  # 单个畸形标签不影响已经提取的字段和媒体。
+        return parser
+
+    def app_fields(self):
+        """应用名沿用产品搜索列，正文和描述独立回传，避免把按钮和开发者当成广告语。"""
+        values = self.values
+        app = values.get("appName")
+        end = values.get("endCardAppName")
+        if end and not end.endswith(("…", "...")) and (not app or end.startswith(app.rstrip(".…"))):
+            app = end
+        copy = list(dict.fromkeys(values[k] for k in ("headline", "body") if k in values))
+        return {"productName": app[:500] if app else None, "copyText": "\n".join(copy)[:4000] or None,
+                "description": values.get("description"),
+                **{key: values[key] for key in ("developerName", "appCategory", "ctaText", "endCardAppName")
+                   if key in values and not values[key].endswith(("…", "..."))}}
+
+
+def _preview_metadata(preview):
+    return {key: preview[key] for key in ("developerName", "appCategory", "ctaText", "endCardAppName")
+            if preview.get(key)}
 
 
 class GoogleTransparencyWorker(BaseWorker):
@@ -510,6 +568,17 @@ class GoogleTransparencyWorker(BaseWorker):
                     ad.feed(markup)
                     ad.close()
                     fields = ad.fields()
+                    if "data-asoch-targets" in markup:
+                        marked = _MarkedCopy.read(markup)
+                        if marked.values:
+                            structured = marked.app_fields()
+                            if not structured["copyText"] and not structured["productName"]:
+                                # 未标记的正文仍可用，去掉按钮、开发者等界面文字。
+                                labels = set(marked.values.values())
+                                structured["copyText"] = "\n".join(p for p in ad.parts if p not in labels)[:4000] or None
+                            fields.update(structured)
+                            if not fields["mediaUrl"] and not fields["copyText"] and not fields["description"]:
+                                fields["mediaType"] = None
                     if _has_content(fields):
                         return urls, fields
             return list(dict.fromkeys(urls)), {}
@@ -535,6 +604,7 @@ class GoogleTransparencyWorker(BaseWorker):
                 else:
                     package_name = " ".join(match.group(1).split())
         texts: list[str] = []
+        description = None
         # Google 文字广告组件把标题、描述、展示域名依次放入 data-p。
         # 仅取前两项；展示域名可能与点击后的落地页不同。
         for marker in re.finditer(r"""\bdata-p=["']%\.@\.\[1,\s*""", decoded):
@@ -543,6 +613,8 @@ class GoogleTransparencyWorker(BaseWorker):
             except ValueError:
                 continue
             if isinstance(fields, list):
+                if len(fields) > 1 and isinstance(fields[1], str) and fields[1].strip():
+                    description = description or fields[1].strip()[:2000]
                 for field in fields[:2]:
                     if isinstance(field, str) and field.strip() and field.strip() not in texts:
                         texts.append(field.strip())
@@ -553,21 +625,22 @@ class GoogleTransparencyWorker(BaseWorker):
                 quoted = match.group(1) if match.group(1) is not None else match.group(2)
                 value = re.sub(r"""\\(['"\\])""", r"\1", quoted)
                 value = " ".join(value.split())[:2000]
+                if "description" in field.lower() and value and not _is_preview_label(value):
+                    description = description or value
                 if value and value not in texts:
                     texts.append(value)
+        marked = {}
         if re.search(r"data-asoch-targets|<AdTitle\b|<Description\b", decoded, re.I):
-            parser = _MarkedCopy()
-            markup = re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", decoded, flags=re.S)
-            try:
-                parser.feed(markup.replace(r'\"', '"').replace(r"\'", "'"))
-                parser.close()
-            except (AssertionError, ValueError):
-                pass  # Malformed markup can coexist with usable JSON fields and media.
+            parser = _MarkedCopy.read(decoded)
+            marked = parser.app_fields()
             texts.extend(value for value in parser.texts if value not in texts)
         preview_text = "\n".join(texts[:20]) or None
         # 原始预览留作溯源，过滤后再限量，避免模板标题占用真实文案的位置。
         ad_texts = [text for text in texts if not _is_preview_label(text)]
         parsed = cls._parse_preview_text("\n".join(ad_texts[:20]))
+        app_name = marked.get("productName") or app_name
+        if app_name and not _is_preview_label(app_name):
+            ad_texts = [t for t in ad_texts if t not in (app_name, marked.get("description") or description)]
         copy_text = "\n".join(ad_texts[:10])[:4000] or None
         video_id = cls._extract_youtube_video_id(decoded)
         video_match = re.search(r"(?:(?:https?:)?//)[^\"'<>\s]+googlevideo\.com/videoplayback\?[^\"'<>\s]+", decoded, re.I)
@@ -579,7 +652,9 @@ class GoogleTransparencyWorker(BaseWorker):
             "landingUrl": _landing_url(decoded),
             "productName": app_name if app_name and not _is_preview_label(app_name) else parsed["productName"],
             "packageName": package_name or parsed["packageName"],
-            "copyText": copy_text or parsed["copyText"],
+            "copyText": copy_text,
+            "description": marked.get("description") or description,
+            **_preview_metadata(marked),
             "mediaUrl": media_url if video_id else (media_url or image_url),
             "previewImageUrl": image_url,
             "mediaType": "VIDEO" if media_url or video_id else ("IMAGE" if image_url else None),
@@ -691,6 +766,7 @@ class GoogleTransparencyWorker(BaseWorker):
                             "format": preview.get("mediaType") or ("TEXT" if preview.get("copyText") else None),
                             "title": preview.get("productName"),
                             "copyText": preview.get("copyText"),
+                            "description": preview.get("description"),
                             "landingUrl": preview.get("landingUrl"),
                             "creativeUrl": creative_url,
                             "sourceUrl": f"https://adstransparency.google.com/advertiser/{advertiser_id}?region={region}",
@@ -706,6 +782,7 @@ class GoogleTransparencyWorker(BaseWorker):
                                 "previewStatus": preview_status,
                                 "previewText": preview.get("previewText"),
                                 "packageName": preview.get("packageName"),
+                                **_preview_metadata(preview),
                             },
                         }
                         items.append(item)
@@ -862,6 +939,7 @@ class GoogleTransparencyWorker(BaseWorker):
                     # 预览文案中通常包含竞品产品名；包名只有页面明确返回时才填入，不能臆造。
                     "detectedProductName": preview["productName"],
                     "detectedPackageName": preview["packageName"],
+                    **_preview_metadata(preview),
                     "youtubeVideoId": preview["youtubeVideoId"],
                 }
                 item = {
@@ -875,6 +953,7 @@ class GoogleTransparencyWorker(BaseWorker):
                     # 标准列用于 CMS 直接展示，完整预览文案仍保存在 platformData 中。
                     "title": preview["productName"],
                     "copyText": preview["copyText"],
+                    "description": preview.get("description"),
                     "versionId": record["version_id"],
                     "cardLabel": record["label"],
                     "creativeUrl": record["detail_url"],
@@ -1009,7 +1088,7 @@ class GoogleTransparencyWorker(BaseWorker):
             for content_frame in frames:
                 body = content_frame.locator("body")
                 body_text = (await body.inner_text()).strip()
-                if body_text and not result["copyText"]:
+                if body_text and not result["copyText"] and not result["productName"] and not result.get("description"):
                     result["previewText"] = body_text[:2000]
                     parsed = GoogleTransparencyWorker._parse_preview_text(result["previewText"])
                     result["productName"] = parsed["productName"] or result["productName"]

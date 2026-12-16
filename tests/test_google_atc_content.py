@@ -256,6 +256,91 @@ def test_explicit_preview_copy(markup, expected):
     assert GoogleTransparencyWorker._parse_atc_preview(markup)["copyText"] == expected
 
 
+def test_video_app_metadata_does_not_pollute_copy():
+    markup = (
+        '<AdTitle>Google Responsive Display Ad Video</AdTitle>'
+        '<a data-asoch-targets="ad0,ochAppName">Echo Music-Music Player<br>&amp; MP3</a>'
+        '<a data-asoch-targets="ad0,ochAppName">Echo Music-Music Player &amp; MP3</a>'
+        '<a data-asoch-targets="ad0,ochBody"><div><span>MP3 Player with Sound Effects</span></div></a>'
+        '<a data-asoch-targets="ad0, ochBody">MP3 Player with Sound Effects</a>'
+        '<a data-asoch-targets="ad0,ochDescription"><span>Play Music with Superior Sound Quality</span></a>'
+        '<a data-asoch-targets="ad0,ochDeveloperName"><div class="metadata-label"><span>DEVELOPER</span>'
+        '</div><div>Dorii Games Studio</div></a>'
+        '<a data-asoch-targets="ad0,ochAppCategory">Category</a>'
+        '<a data-asoch-targets="ad0,ochButton,stateEndcard">Install</a>'
+        '<a data-asoch-targets="ad0,ochEndCardAppName">Echo Music-Music Player &amp;…</a>'
+    )
+    preview = GoogleTransparencyWorker._parse_atc_preview(markup)
+    assert preview["productName"] == "Echo Music-Music Player & MP3"
+    assert preview["copyText"] == "MP3 Player with Sound Effects"
+    assert preview["description"] == "Play Music with Superior Sound Quality"
+    assert preview["developerName"] == "Dorii Games Studio"
+    assert preview["ctaText"] == "Install"
+    assert not preview.get("appCategory") and not preview.get("endCardAppName")
+
+
+@pytest.mark.parametrize("name,end,expected", [
+    ("Future Self™", "Future Self™: AI Face Aging", "Future Self™: AI Face Aging"),
+    ("Quick Recovery", "Quick Recovery: File…", "Quick Recovery"),
+    ("Quick Recovery", "Other App", "Quick Recovery"),
+])
+def test_app_only_has_no_invented_copy(name, end, expected):
+    preview = GoogleTransparencyWorker._parse_atc_preview(
+        f'<a data-asoch-targets="ad0,ochAppName">{name}</a>'
+        f'<a data-asoch-targets="ad0,ochEndCardAppName">{end}</a>'
+        '<a data-asoch-targets="ad0,ochButton">Install</a>'
+        '<AdTitle>Google Responsive Display Ad Video</AdTitle>'
+    )
+    assert preview["productName"] == expected
+    assert not preview["copyText"] and not preview["description"]
+
+
+@pytest.mark.asyncio
+async def test_inline_google_callback_maps_separate_fields(monkeypatch):
+    worker = GoogleTransparencyWorker()
+    markup = ('<a data-asoch-targets="ad0,ochAppName">Test App</a>'
+              '<a data-asoch-targets="ad0,ochBody">Recover files</a>'
+              '<a data-asoch-targets="ad0,ochDescription">Get your files back</a>'
+              '<a data-asoch-targets="ad0,ochButton">Install</a>')
+    rpc = AsyncMock(return_value={"1": [{"2": "CR1", "3": {"3": {"2": markup}}}]})
+    monkeypatch.setattr(worker, "_atc_rpc", rpc)
+    item = (await worker.run({"keyword": "AR09354817122947039233"})).items[0]
+    rpc.assert_awaited_once()
+    assert item["title"] == "Test App" and item["copyText"] == "Recover files"
+    assert item["description"] == "Get your files back" and item["platformData"]["ctaText"] == "Install"
+
+
+@pytest.mark.asyncio
+async def test_inline_cta_alone_is_not_copy():
+    item = {"2": "CR1", "3": {"3": {"2": '<a data-asoch-targets="ad0,ochButton">Install</a>'},
+                               "1": {"4": "https://preview.test/video"}}}
+    urls, fields, _ = await GoogleTransparencyWorker._atc_preview_urls(None, "AR1", item)
+    assert urls == ["https://preview.test/video"] and not fields.get("copyText")
+
+
+@pytest.mark.asyncio
+async def test_web_cards_forward_structured_ad_description():
+    page = MagicMock(url="https://adstransparency.google.com/advertiser/AR123")
+    name, cards, scripts, link, icon, frames = (MagicMock() for _ in range(6))
+    page.locator.side_effect = [name, cards]
+    name.count = link.first.count = icon.count = frames.count = AsyncMock(return_value=0)
+    cards.count = scripts.count = AsyncMock(return_value=1)
+    scripts.first.get_attribute = AsyncMock(return_value="https://preview.test/content.js?creativeId=123")
+    card = cards.nth.return_value
+    card.get_attribute = AsyncMock(return_value="Ad")
+    card.inner_text = AsyncMock(return_value="")
+    card.locator.side_effect = [scripts, link, icon, frames]
+    markup = ('<a data-asoch-targets="ad0,ochAppName">Reader</a>'
+              '<a data-asoch-targets="ad0,ochBody">Read today</a>'
+              '<a data-asoch-targets="ad0,ochDescription">Free books</a>')
+    page.context.request.get = AsyncMock(return_value=SimpleNamespace(
+        status=200, ok=True, text=AsyncMock(return_value=markup)))
+    rows, limited = await GoogleTransparencyWorker._parse_creatives(page, 1, "ANYWHERE", 1000)
+    assert not limited and len(rows) == 1
+    assert rows[0]["title"] == "Reader" and rows[0]["copyText"] == "Read today"
+    assert rows[0]["description"] == "Free books"
+
+
 @pytest.mark.asyncio
 async def test_rpc_summary_counts_requests_and_outcomes(monkeypatch, caplog):
     from app.workers.google_transparency import worker as module
@@ -307,7 +392,7 @@ async def test_web_preview_counts_are_isolated_per_run(monkeypatch, caplog):
     monkeypatch.setattr(worker, "_search_web", search)
     with caplog.at_level("INFO", logger="uvicorn.error"):
         await asyncio.gather(worker.run({"keyword": "empty", "markup": ""}),
-                             worker.run({"keyword": "full", "markup": '<span data-asoch-targets="ochAppName">App</span>'}))
+                             worker.run({"keyword": "full", "markup": '<span data-asoch-targets="ochBody">Try App</span>'}))
     logs = [msg for msg in caplog.messages if "抓取汇总" in msg]
     assert len(logs) == 2
     for msg in logs:
