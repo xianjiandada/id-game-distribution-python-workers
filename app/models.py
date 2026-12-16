@@ -74,6 +74,7 @@ class JobView(BaseModel):
     errorCode: str | None = None
     errorMessage: str | None = None
     processedCreatives: list[dict[str, Any]] = Field(default_factory=list)
+    seenCreatives: list[dict[str, Any]] = Field(default_factory=list)
     scanStats: dict[str, int] = Field(default_factory=dict)
     acceptedAt: datetime
     startedAt: datetime | None = None
@@ -83,6 +84,7 @@ class JobView(BaseModel):
 class WorkerResult(BaseModel):
     """Worker 实现返回给宿主编排层的统一结果模型。"""
     processedCreatives: list[dict[str, Any]] = Field(default_factory=list)
+    seenCreatives: list[dict[str, Any]] = Field(default_factory=list)
     scanStats: dict[str, int] = Field(default_factory=dict)
     status: JobStatus = JobStatus.SUCCESS
     fetchedCount: int = 0
@@ -108,6 +110,7 @@ class CallbackPayload(BaseModel):
     startedAt: datetime | None = None
     finishedAt: datetime | None = None
     processedCreatives: list[dict[str, Any]] = Field(default_factory=list)
+    seenCreatives: list[dict[str, Any]] = Field(default_factory=list)
     scanStats: dict[str, int] = Field(default_factory=dict)
     # 采集日期和采集时间，分别用于按天汇总和精确审计。
     collectionDate: str | None = None

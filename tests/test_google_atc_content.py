@@ -161,8 +161,70 @@ async def test_candidate_budget_applies_even_if_every_row_is_known(monkeypatch):
     monkeypatch.setattr(worker, "_atc_preview_urls", preview)
     result = await worker.run({"keyword": "AR09354817122947039233", "knownCreativeIDs": ["CR1", "CR2"]})
     assert result.status == JobStatus.SUCCESS and result.items == []
+    assert result.seenCreatives == [{"externalAdID": "CR1"}, {"externalAdID": "CR2"}]
     rpc.assert_awaited_once()
     preview.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_actual_hits_survive_rate_limit_and_callback_retry(monkeypatch):
+    from datetime import datetime, timezone
+    from app.models import JobView
+    from app.service import JobService
+    from app.workers.google_transparency.worker import _RateLimited
+
+    worker = GoogleTransparencyWorker()
+    rows = [{"2": "CR1", "7": {"1": "1799000000"}}, {"2": "CR1", "7": {"1": 1799000010}},
+            {"2": "CR2", "7": {"1": 100}}, {"2": "CR3"}]
+    monkeypatch.setattr(worker, "_atc_rpc", AsyncMock(side_effect=[{"1": rows, "2": "next"}, _RateLimited("429")]))
+    preview = AsyncMock()
+    monkeypatch.setattr(worker, "_atc_preview_urls", preview)
+    result = await worker.run({"keyword": "AR09354817122947039233", "windowStart": "2026-11-25T00:00:00Z",
+                               "knownCreativeIDs": ["CR1", "CR2", "CR3", "CR4"]})
+    assert result.errorCode == "GOOGLE_RATE_LIMITED"
+    preview.assert_not_awaited()
+    now = datetime.now(timezone.utc)
+    job = JobView(jobID="test", runID=1, worker="google_transparency", status=result.status,
+                  payload={}, acceptedAt=now, finishedAt=now)
+    JobService._apply_result(job, result)
+    payload = JobService._payload(JobView.model_validate_json(job.model_dump_json()))
+    assert not payload.items and not payload.processedCreatives
+    assert payload.seenCreatives == [{"externalAdID": "CR1", "lastShown": 1799000010}, {"externalAdID": "CR3"}]
+
+
+@pytest.mark.asyncio
+async def test_web_known_card_records_only_observed_id():
+    page = MagicMock(url="https://adstransparency.google.com/advertiser/AR123")
+    name, cards, scripts, link = (MagicMock() for _ in range(4))
+    page.locator.side_effect = [name, cards]
+    name.count = scripts.count = AsyncMock(return_value=0)
+    cards.count = link.first.count = AsyncMock(return_value=1)
+    link.first.get_attribute = AsyncMock(return_value="/advertiser/AR123/creative/CR123")
+    cards.nth.return_value.get_attribute = AsyncMock(return_value="Ad")
+    cards.nth.return_value.locator.side_effect = [scripts, link]
+    hits = {}
+    assert await GoogleTransparencyWorker._parse_creatives(
+        page, 10, "ANYWHERE", 1000, {"CR123", "CR222"}, observed=hits) == ([], None)
+    assert hits == {"CR123": {"externalAdID": "CR123"}}
+
+
+@pytest.mark.asyncio
+async def test_multi_country_merges_hits_and_preserves_limited_results():
+    from app.models import WorkerResult
+    from app.workers.countries import collect_countries
+
+    worker = SimpleNamespace(run=AsyncMock(side_effect=[
+        WorkerResult(items=[{"externalAdID": "CR2"}],
+                     processedCreatives=[{"externalAdID": "CR2", "status": "REMOVED", "lastShown": "70"}],
+                     seenCreatives=[{"externalAdID": "CR1", "lastShown": 80}]),
+        WorkerResult(status=JobStatus.FAILED, errorCode="GOOGLE_RATE_LIMITED",
+                     processedCreatives=[{"externalAdID": "CR2", "status": "FAILED", "lastShown": "75"}],
+                     seenCreatives=[{"externalAdID": "CR1", "lastShown": 60}]),
+    ]))
+    result = await collect_countries(worker, {"countryCodes": ["JP", "US", "FR"]}, 60)
+    assert result.status == JobStatus.PARTIAL_SUCCESS and worker.run.await_count == 2
+    assert result.seenCreatives == [{"externalAdID": "CR1", "regions": ["JP", "US"], "lastShown": 80}]
+    assert result.processedCreatives == [{"externalAdID": "CR2", "status": "REMOVED", "lastShown": 75}]
 
 
 @pytest.mark.asyncio

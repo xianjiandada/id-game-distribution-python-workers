@@ -111,6 +111,7 @@ class JobService:
         """把 Worker 标准结果复制到可查询的任务模型。"""
         job.status = result.status
         job.processedCreatives = result.processedCreatives
+        job.seenCreatives = result.seenCreatives
         job.scanStats = result.scanStats
         job.fetchedCount = result.fetchedCount
         job.newCount = result.newCount
@@ -156,6 +157,7 @@ class JobService:
             newCount=job.newCount,
             updatedCount=job.updatedCount,
             items=job.items, processedCreatives=job.processedCreatives,
+            seenCreatives=job.seenCreatives,
             errorCode=job.errorCode,
             errorMessage=job.errorMessage,
             restrictionType=job.restrictionType,

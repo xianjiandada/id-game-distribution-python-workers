@@ -19,6 +19,7 @@ async def collect_countries(worker, payload, timeout):
     scopes = codes or [None]
     pages = []
     processed = {}
+    observed = {}
     failures = []
     stats = Counter()
     limited = None
@@ -37,19 +38,31 @@ async def collect_countries(worker, payload, timeout):
         except Exception as exc:
             result = WorkerResult(status=JobStatus.FAILED, errorCode="WORKER_EXCEPTION", errorMessage=str(exc)[:300])
         for item in result.items:
-            observed = [country] if country else []
+            request_regions = [country] if country else []
             # 与平台主动披露的覆盖地区分别保留，筛选字段收录两类有依据的地区。
-            item["requestRegions"] = observed
-            item["regions"] = sorted(set(observed + item.get("regions", [])))
+            item["requestRegions"] = request_regions
+            item["regions"] = sorted(set(request_regions + item.get("regions", [])))
+        for entry in result.seenCreatives:
+            key = entry["externalAdID"]
+            hit = observed.setdefault(key, {"externalAdID": key})
+            if country:
+                hit.setdefault("regions", []).append(country)
+            if entry.get("lastShown"):
+                hit["lastShown"] = max(hit.get("lastShown", 0), entry["lastShown"])
         if len(scopes) == 1:
+            result.seenCreatives = list(observed.values())
             return result
         stats.update(result.scanStats)
         # 各地区共用配置级去重。跨地区重复命中时保留最有用的结果。
-        rank = {"FAILED": 0, "NO_MEDIA": 1, "SKIPPED": 2, "SUCCESS": 3}
+        rank = {"FAILED": 0, "NO_MEDIA": 1, "SKIPPED": 2, "SUCCESS": 3, "REMOVED": 4}
         for entry in result.processedCreatives:
             key = entry["externalAdID"]
-            if key not in processed or rank[entry["status"]] > rank[processed[key]["status"]]:
-                processed[key] = entry
+            previous = processed.get(key)
+            if previous is None or rank[entry["status"]] > rank[previous["status"]]:
+                processed[key] = dict(entry)
+            timestamps = [int(e["lastShown"]) for e in (previous, entry) if e and str(e.get("lastShown")).isdigit()]
+            if timestamps:
+                processed[key]["lastShown"] = max(timestamps)
         pages.append(result.items)
         if result.status != JobStatus.SUCCESS:
             failures.append(f"{country}: {result.errorMessage or result.status.value}")
@@ -79,10 +92,10 @@ async def collect_countries(worker, payload, timeout):
     if limited:
         return WorkerResult(status=JobStatus.PARTIAL_SUCCESS if items else JobStatus.FAILED,
                             items=list(items.values()), fetchedCount=len(items), newCount=len(items),
-                            processedCreatives=seen, scanStats=dict(stats), errorCode=limited.errorCode, restrictionType="RATE_LIMITED",
+                            processedCreatives=seen, seenCreatives=list(observed.values()), scanStats=dict(stats), errorCode=limited.errorCode, restrictionType="RATE_LIMITED",
                             errorMessage=limited.errorMessage, restrictionEvidence=limited.restrictionEvidence)
     if failures:
         status = JobStatus.PARTIAL_SUCCESS if items or len(failures) < len(scopes) else last_status
-    return WorkerResult(status=status, processedCreatives=seen, scanStats=dict(stats), items=list(items.values()), fetchedCount=len(items), newCount=len(items),
+    return WorkerResult(status=status, processedCreatives=seen, seenCreatives=list(observed.values()), scanStats=dict(stats), items=list(items.values()), fetchedCount=len(items), newCount=len(items),
                         errorCode="COUNTRY_QUERY_FAILED" if failures else None,
                         errorMessage=" | ".join(failures)[:500] or None)

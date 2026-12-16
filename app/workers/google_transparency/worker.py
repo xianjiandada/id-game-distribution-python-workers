@@ -293,7 +293,9 @@ class GoogleTransparencyWorker(BaseWorker):
         counts = Counter()
         token = _run_counts.set(counts)
         unsuccessful = []
-        payload = dict(payload, _unsuccessful=unsuccessful)
+        # 只记录列表中实际命中的已知创意，不把下发的整份去重名单当作本轮结果。
+        observed = {}
+        payload = dict(payload, _unsuccessful=unsuccessful, _observed=observed)
         keyword = str(payload.get("keyword") or "").strip()
         rpc = self._is_advertiser_id(keyword)
         result = None
@@ -303,6 +305,7 @@ class GoogleTransparencyWorker(BaseWorker):
         finally:
             if result is not None:
                 result.processedCreatives = unsuccessful + [_processed(item) for item in result.items if item.get("externalAdID")]
+                result.seenCreatives = list(observed.values())
                 result.scanStats = {key: counts[key] for key in (
                     "candidates", "old", "known", "skipped", "requests", "lists", "details", "http429", "cooldown"
                 )}
@@ -383,7 +386,8 @@ class GoogleTransparencyWorker(BaseWorker):
                     payload.get("scriptTimeoutMs"), 8000
                 )
                 items, limited = await self._parse_creatives(page, max_results, region, script_timeout_ms,
-                                                            set(payload.get("knownCreativeIDs") or []), payload.get("_unsuccessful"))
+                                                            set(payload.get("knownCreativeIDs") or []), payload.get("_unsuccessful"),
+                                                            payload.get("_observed"))
                 if items is None:
                     return WorkerResult(status=JobStatus.FAILED, errorCode="GOOGLE_CREATIVES_UNREADABLE",
                                         errorMessage="Google 素材卡片未返回可识别的平台素材 ID")
@@ -624,7 +628,14 @@ class GoogleTransparencyWorker(BaseWorker):
                             continue
                         whole_page_old = False
                         creative_id = str(creative.get("2") or "").strip()
-                        if not creative_id or creative_id in seen_ids:
+                        if not creative_id:
+                            continue
+                        if creative_id in known_ids:
+                            observed = payload.get("_observed", {})
+                            entry = observed.setdefault(creative_id, {"externalAdID": creative_id})
+                            if str(last_shown).isdigit() and 0 < int(last_shown) < 253402300800:
+                                entry["lastShown"] = max(entry.get("lastShown", 0), int(last_shown))
+                        if creative_id in seen_ids:
                             continue
                         seen_ids.add(creative_id)
                         if creative_id in known_ids:
@@ -734,7 +745,8 @@ class GoogleTransparencyWorker(BaseWorker):
 
     @staticmethod
     async def _parse_creatives(
-        page, max_results: int | None, region: str, script_timeout_ms: int, known_ids=None, unsuccessful=None
+        page, max_results: int | None, region: str, script_timeout_ms: int, known_ids=None, unsuccessful=None,
+        observed=None
     ) -> tuple[list[dict] | None, str | None]:
         """从素材卡片的无障碍标签、预览脚本和嵌套广告 iframe 提取素材。"""
         advertiser = ""
@@ -769,6 +781,8 @@ class GoogleTransparencyWorker(BaseWorker):
             else:
                 creative_id = linked_id.group(1)
             if known_ids and creative_id in known_ids:
+                if observed is not None:
+                    observed.setdefault(creative_id, {"externalAdID": creative_id})
                 _count("known")
                 skipped_known = True
                 continue
